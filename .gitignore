@@ -1,0 +1,5 @@
+/target
+/test_dbs/
+*.local.md
+.DS_Store
+.idea/

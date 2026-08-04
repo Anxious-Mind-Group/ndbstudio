@@ -372,3 +372,13 @@ AGPL-3.0 - See [LICENSE](../../LICENSE)
 **Built with**: Rust 🦀 • ratatui 🐀 • NopalDB 🌵
 
 Maintained by the NopalDB community.
+
+## Relación con el engine
+
+Este repositorio nació del split de [sharop/nopaldb](https://github.com/sharop/nopaldb)
+(historial git incluido). Depende del crate `nopaldb` publicado en crates.io, no de una
+copia local del engine.
+
+**Nota de acoplamiento**: NDStudio importa `nopaldb::query::nql::parser::ast` (API
+profunda del parser NQL, p. ej. en `src/workbench.rs`). Un cambio breaking en el parser
+del engine requiere un PR coordinado en este repo.
