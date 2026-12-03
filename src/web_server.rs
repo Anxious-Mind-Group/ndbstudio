@@ -21,6 +21,8 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const MAIN_JS: &str = include_str!("../web/main.js");
 const API_JS: &str = include_str!("../web/api.js");
 const UI_JS: &str = include_str!("../web/ui.js");
+// Served in every build; it hides itself when `/api/lab/status` is missing.
+const LAB_JS: &str = include_str!("../web/lab.js");
 const EDITOR_JS: &str = include_str!("../web/editor.js");
 const GRAPH_JS: &str = include_str!("../web/graph.js");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
@@ -140,12 +142,19 @@ pub async fn serve(db_path: Option<String>, bind_addr: String) -> Result<()> {
         workbench: Arc::new(RwLock::new(workbench)),
     };
 
+    #[cfg(feature = "lab")]
+    let lab_router = crate::lab::web::router(state.workbench.clone(), &bind_addr).await?;
+
     let app = Router::new()
         .route("/", get(index))
         .route("/app", get(index))
+        // Client-side routes (history.pushState); a reload must not 404.
+        .route("/workbench", get(index))
+        .route("/launcher", get(index))
         .route("/assets/main.js", get(main_js))
         .route("/assets/api.js", get(api_js))
         .route("/assets/ui.js", get(ui_js))
+        .route("/assets/lab.js", get(lab_js))
         .route("/assets/editor.js", get(editor_js))
         .route("/assets/graph.js", get(graph_js))
         .route("/assets/styles.css", get(styles_css))
@@ -184,6 +193,8 @@ pub async fn serve(db_path: Option<String>, bind_addr: String) -> Result<()> {
             axum::routing::put(update_finding).delete(delete_finding),
         )
         .with_state(state);
+    #[cfg(feature = "lab")]
+    let app = app.merge(lab_router);
 
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -231,6 +242,17 @@ async fn api_js() -> Response {
             ("cache-control", "no-store"),
         ],
         API_JS,
+    )
+        .into_response()
+}
+
+async fn lab_js() -> Response {
+    (
+        [
+            ("content-type", "application/javascript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        LAB_JS,
     )
         .into_response()
 }

@@ -22,6 +22,8 @@ use std::{
 };
 
 mod app;
+#[cfg(feature = "lab")]
+mod lab;
 mod engine;
 mod session;
 mod ui;

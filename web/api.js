@@ -393,6 +393,7 @@ async function runQuery() {
 
   setStatus("running", "accent");
   els.runButton.disabled = true;
+  state.labGraphHint = null;
   state.graphExpandedNodes = [];
   state.graphExpandedEdges = [];
 
