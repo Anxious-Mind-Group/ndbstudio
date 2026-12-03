@@ -1,6 +1,6 @@
 [package]
 name = "ndbstudio"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Sharop <sharop@gmail.com>"]
@@ -26,7 +26,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 
 # NopalDB integration (crates.io — this repo no longer lives in the engine workspace)
-nopaldb = { version = "0.5", features = ["core"] }
+nopaldb = { version = "0.11.10", features = ["full", "cypher"] }
 
 # Additional dependencies
 syntect = "5"

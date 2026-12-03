@@ -1,0 +1,28 @@
+name: Engine latest
+
+# Weekly build against the newest `nopaldb` allowed by Cargo.toml, so an
+# engine release that breaks ndbstudio is caught in days, not months.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+jobs:
+  latest-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Update nopaldb within the allowed range
+        run: cargo update -p nopaldb
+      - name: Report engine versions
+        run: |
+          echo "Locked: $(cargo tree -p nopaldb --depth 0 | head -1)"
+          echo "Newest on crates.io: $(cargo search nopaldb --limit 1 | head -1)"
+      - name: Build
+        run: cargo build --all-features
+      - name: Test
+        run: cargo test
+      - name: Clippy
+        run: cargo clippy --all-features -- -D warnings

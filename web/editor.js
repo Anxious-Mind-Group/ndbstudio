@@ -9,16 +9,18 @@ const CM_CDN = "https://esm.sh";
 const NQL_KEYWORDS = [
   "find", "from", "where", "group", "by", "having", "order", "limit",
   "offset", "at", "timestamp", "export", "with", "add", "update", "set",
-  "delete", "sketch", "commit", "create", "drop", "index", "explain",
+  "delete", "upsert", "create", "unique", "drop", "index", "explain",
   "asc", "desc", "and", "or", "not", "as", "on", "type", "in", "like",
-  "hash", "btree", "fulltext", "csv", "json", "arrow", "parquet",
+  "distinct", "hash", "btree", "fulltext", "taxonomy",
+  "csv", "json", "arrow", "parquet",
   "true", "false", "null", "profile", "run",
 ];
 
 const NQL_FUNCTIONS = [
   "count", "sum", "avg", "min", "max",
   "pagerank", "betweenness", "clustering", "degree", "shortestpath",
-  "community", "community_fast", "leiden",
+  "community", "community_fast", "leiden", "in_community",
+  "hybrid", "instanceof",
   "has_embedding", "embedding_similarity", "knn_nodes", "similar_to",
   "pattern_has_embeddings", "pattern_embedding",
   "path_has_embeddings", "path_embedding",

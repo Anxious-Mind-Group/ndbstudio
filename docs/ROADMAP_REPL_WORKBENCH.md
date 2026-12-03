@@ -116,5 +116,5 @@ Entregable:
 ## Criterios Go/No-Go por fase
 
 1. Sin regresion de UX actual (scroll, panels, commands).
-2. `cargo test -p ndbstudio` estable.
+2. `cargo test` estable.
 3. Tiempos de render UI sin bloqueos percibidos.

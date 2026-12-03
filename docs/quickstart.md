@@ -7,19 +7,19 @@
 Desde la raiz del repo:
 
 ```bash
-cargo run -p ndbstudio -- ./ruta/a/tu.db
+cargo run -- ./ruta/a/tu.db
 ```
 
 Ejemplo:
 
 ```bash
-cargo run -p ndbstudio -- ../synthetic_offshore/data/synthetic_offshore.db
+cargo run -- ../synthetic_offshore/data/synthetic_offshore.db
 ```
 
 Si quieres desactivar la pantalla de loading:
 
 ```bash
-NDBSTUDIO_NO_LOADING=1 cargo run -p ndbstudio -- ./ruta/a/tu.db
+NDBSTUDIO_NO_LOADING=1 cargo run -- ./ruta/a/tu.db
 ```
 
 ## 2) Flujo basico
