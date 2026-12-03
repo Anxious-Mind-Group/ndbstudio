@@ -84,6 +84,10 @@
   (newest 10; editing or removing a scored question drops them) and shown as a question × mode matrix with means. A run card can
   add its question to a set ("Add to eval set"). TUI: `eval list`,
   `eval run <set> [full]`, `eval show <set>`, `eval add <set>`.
+- Lab answers stream: a run's card and the TUI's Answer tab show each step as
+  it ends and the answer as the model writes it (OpenAI-compatible and
+  Anthropic streaming). `POST /api/lab/run/stream` serves the run as
+  server-sent events; Cancel still stores nothing.
 
 ### Removed
 - `sketch` and `commit` from editor highlighting (the engine rejects them).

@@ -394,6 +394,139 @@ impl ProviderClient {
         }
     }
 
+    /// Like `chat`, but reads the answer as it is generated and hands each
+    /// piece of text to `on_text`. Tool calls are not streamed: a request
+    /// with tools falls back to `chat`.
+    pub async fn chat_stream(
+        &self,
+        request: &ChatRequest,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<ChatResponse> {
+        if !request.tools.is_empty() {
+            return self.chat(request).await;
+        }
+        let anthropic = self.config.kind == ProviderKind::Anthropic;
+        let (url, mut payload) = if anthropic {
+            (
+                format!("{}/v1/messages", self.config.base_url),
+                anthropic_request(request),
+            )
+        } else {
+            let mut payload = openai_request(request, self.config.id == "openai");
+            payload["stream_options"] = json!({ "include_usage": true });
+            (
+                format!("{}/chat/completions", self.config.base_url),
+                payload,
+            )
+        };
+        payload["stream"] = json!(true);
+        let mut response = self
+            .authorize(self.http.post(url))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "{} request failed: {}",
+                    self.config.label,
+                    err.without_url()
+                )
+            })?;
+        let status = response.status();
+        // Some OpenAI-compatible servers refuse `stream_options` or
+        // streaming itself: ask once more without streaming.
+        if !anthropic
+            && matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
+            return self.chat_whole(request, on_text).await;
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            bail!(
+                "{} returned HTTP {}: {}",
+                self.config.label,
+                status.as_u16(),
+                truncate(&text, ERROR_BODY_LIMIT)
+            );
+        }
+        let is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        if !is_sse {
+            // The server ignored `stream` and answered in one piece.
+            let text = response.text().await.map_err(|err| {
+                anyhow!(
+                    "{} response could not be read: {}",
+                    self.config.label,
+                    err.without_url()
+                )
+            })?;
+            let body: Value = serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "{} returned invalid JSON: {}",
+                    self.config.label,
+                    truncate(&text, ERROR_BODY_LIMIT)
+                )
+            })?;
+            let reply = if anthropic {
+                parse_anthropic_response(&body)?
+            } else {
+                parse_openai_response(&body)?
+            };
+            let answer = reply.text();
+            if !answer.is_empty() {
+                on_text(&answer);
+            }
+            return Ok(reply);
+        }
+        let mut sse = SseParser::default();
+        let mut state = StreamState::default();
+        let mut handle = |events: Vec<SseEvent>, state: &mut StreamState| -> Result<()> {
+            for event in events {
+                let text = if anthropic {
+                    state.apply_anthropic(event.event.as_deref(), &event.data)?
+                } else {
+                    state.apply_openai(&event.data)?
+                };
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    state.text.push_str(&text);
+                    on_text(&text);
+                }
+            }
+            Ok(())
+        };
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            anyhow!(
+                "{} stream broke off: {}",
+                self.config.label,
+                err.without_url()
+            )
+        })? {
+            handle(sse.push(&chunk), &mut state)?;
+        }
+        handle(sse.finish(), &mut state)?;
+        Ok(state.into_response())
+    }
+
+    /// `chat`, handing the whole answer to `on_text` at once.
+    async fn chat_whole(
+        &self,
+        request: &ChatRequest,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<ChatResponse> {
+        let reply = self.chat(request).await?;
+        let answer = reply.text();
+        if !answer.is_empty() {
+            on_text(&answer);
+        }
+        Ok(reply)
+    }
+
     async fn send(&self, builder: reqwest::RequestBuilder) -> Result<Value> {
         let response = builder.send().await.map_err(|err| {
             anyhow!(
@@ -434,6 +567,193 @@ fn truncate(text: &str, limit: usize) -> String {
     } else {
         format!("{}…", text.chars().take(limit).collect::<String>())
     }
+}
+
+// ── Server-sent events ─────────────────────────────────────────────────────
+// The streaming formats of both APIs are server-sent events: lines of
+// `field: value`, one event per blank-line-separated block.
+
+#[derive(Debug, Clone, PartialEq)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+#[derive(Debug, Default)]
+struct SseParser {
+    /// Bytes not yet ending in a newline (a chunk may split a line, or a
+    /// UTF-8 character).
+    pending: Vec<u8>,
+    event: Option<String>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.pending.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            self.line(line.trim_end_matches(['\n', '\r']), &mut events);
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if !self.pending.is_empty() {
+            let rest = std::mem::take(&mut self.pending);
+            let rest = String::from_utf8_lossy(&rest).into_owned();
+            self.line(rest.trim_end_matches('\r'), &mut events);
+        }
+        self.line("", &mut events);
+        events
+    }
+
+    fn line(&mut self, line: &str, events: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                events.push(SseEvent {
+                    event: self.event.take(),
+                    data: std::mem::take(&mut self.data).join("\n"),
+                });
+            }
+            self.event = None;
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "data" => self.data.push(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// What a streamed answer adds up to.
+#[derive(Debug, Default)]
+struct StreamState {
+    text: String,
+    usage: Usage,
+    stop_reason: Option<String>,
+}
+
+impl StreamState {
+    /// One `data:` payload of a Chat Completions stream; returns new text.
+    fn apply_openai(&mut self, data: &str) -> Result<Option<String>> {
+        if data.trim() == "[DONE]" {
+            return Ok(None);
+        }
+        let value: Value = serde_json::from_str(data)
+            .with_context(|| format!("invalid stream event: {}", truncate(data, 200)))?;
+        if let Some(error) = value.get("error") {
+            bail!("the model failed mid-answer: {}", stream_error(error));
+        }
+        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+            self.usage.input_tokens = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.usage.input_tokens);
+            self.usage.output_tokens = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.usage.output_tokens);
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return Ok(None);
+        };
+        if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.stop_reason = Some(
+                match finish {
+                    "tool_calls" => "tool_use",
+                    "length" => "max_tokens",
+                    _ => "end_turn",
+                }
+                .to_string(),
+            );
+        }
+        Ok(choice
+            .get("delta")
+            .and_then(|d| d.get("content"))
+            .and_then(Value::as_str)
+            .map(str::to_string))
+    }
+
+    /// One event of a Messages stream; returns new text.
+    fn apply_anthropic(&mut self, event: Option<&str>, data: &str) -> Result<Option<String>> {
+        let value: Value = serde_json::from_str(data)
+            .with_context(|| format!("invalid stream event: {}", truncate(data, 200)))?;
+        let kind = event
+            .or_else(|| value.get("type").and_then(Value::as_str))
+            .unwrap_or_default();
+        match kind {
+            "message_start" => {
+                let usage = value.pointer("/message/usage");
+                self.usage.input_tokens = usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.usage.output_tokens = usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Ok(None)
+            }
+            "content_block_delta" => Ok(value
+                .get("delta")
+                .filter(|d| d.get("type").and_then(Value::as_str) == Some("text_delta"))
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)),
+            "message_delta" => {
+                if let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(stop.to_string());
+                }
+                if let Some(out) = value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.usage.output_tokens = out;
+                }
+                Ok(None)
+            }
+            "error" => bail!(
+                "the model failed mid-answer: {}",
+                stream_error(value.get("error").unwrap_or(&value))
+            ),
+            _ => Ok(None),
+        }
+    }
+
+    fn into_response(self) -> ChatResponse {
+        let blocks = if self.text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Block::Text { text: self.text }]
+        };
+        ChatResponse {
+            blocks,
+            stop_reason: self.stop_reason.unwrap_or_else(|| "end_turn".into()),
+            usage: self.usage,
+        }
+    }
+}
+
+fn stream_error(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| truncate(&error.to_string(), ERROR_BODY_LIMIT))
 }
 
 // ── Anthropic wire format ──────────────────────────────────────────────────
@@ -898,6 +1218,127 @@ mod tests {
             max_tokens: 100,
             temperature: Some(0.0),
         }
+    }
+
+    #[test]
+    fn sse_parser_joins_split_lines_and_characters() {
+        let mut parser = SseParser::default();
+        let body = "event: a\ndata: {\"x\":\"caf\u{e9}\"}\n\n: comment\ndata: one\ndata: two\n\ndata: tail";
+        let bytes = body.as_bytes();
+        let mut events = Vec::new();
+        // Feed one byte at a time: lines and the two-byte "é" are split.
+        for b in bytes {
+            events.extend(parser.push(std::slice::from_ref(b)));
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![
+                SseEvent {
+                    event: Some("a".into()),
+                    data: "{\"x\":\"caf\u{e9}\"}".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "one\ntwo".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "tail".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn openai_stream_events_add_up_to_a_response() {
+        let mut state = StreamState::default();
+        let mut text = String::new();
+        for data in [
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"The Medici "}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"[n1]"},"finish_reason":"length"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":7}}"#,
+            "[DONE]",
+        ] {
+            if let Some(t) = state.apply_openai(data).unwrap() {
+                text.push_str(&t);
+            }
+        }
+        state.text = text;
+        let response = state.into_response();
+        assert_eq!(response.text(), "The Medici [n1]");
+        assert_eq!(response.stop_reason, "max_tokens");
+        assert_eq!(
+            response.usage,
+            Usage {
+                input_tokens: 40,
+                output_tokens: 7
+            }
+        );
+        assert!(
+            StreamState::default()
+                .apply_openai(r#"{"error":{"message":"model not found"}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("model not found")
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_events_add_up_to_a_response() {
+        let mut state = StreamState::default();
+        let mut text = String::new();
+        for (event, data) in [
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            ("ping", r#"{"type":"ping"}"#),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" there"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ] {
+            if let Some(t) = state.apply_anthropic(Some(event), data).unwrap() {
+                text.push_str(&t);
+            }
+        }
+        state.text = text;
+        let response = state.into_response();
+        assert_eq!(response.text(), "Hello there");
+        assert_eq!(
+            response.usage,
+            Usage {
+                input_tokens: 25,
+                output_tokens: 15
+            }
+        );
+        assert!(
+            StreamState::default()
+                .apply_anthropic(
+                    Some("error"),
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                )
+                .is_err()
+        );
     }
 
     #[test]

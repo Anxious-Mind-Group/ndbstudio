@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 use super::communities::{self, BuildOptions};
 use super::ingest::{self, EmbedRequest};
-use super::providers::{ProviderClient, ProviderConfig, ProviderKind};
+use super::providers::{ChatRequest, Message, ProviderClient, ProviderConfig, ProviderKind};
 use super::rag::{self, RagMode, RagParams, RunInputs, RunSettings};
 use super::tools::{GraphTools, QueryEmbedder};
 
@@ -60,7 +60,53 @@ async fn mock_embeddings(Json(body): Json<Value>) -> Json<Value> {
 /// - with tools and no tool result yet: call `schema_info`;
 /// - report prompts: a JSON report; map prompts: one point;
 /// - otherwise: an answer citing `[n1]`.
-async fn mock_chat(Json(body): Json<Value>) -> Json<Value> {
+/// With `"stream": true` the same answer comes back as server-sent events,
+/// a few characters per event, with usage in a last chunk.
+async fn mock_chat(Json(body): Json<Value>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let stream = body["stream"] == json!(true);
+    // Servers that do not stream: one ignores `stream`, one refuses it.
+    if stream && body["model"] == "mock-refuses-stream" {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "unknown field stream_options"}})),
+        )
+            .into_response();
+    }
+    let stream = stream && body["model"] != "mock-ignores-stream";
+    let reply = mock_reply(body);
+    if !stream {
+        return Json(reply).into_response();
+    }
+    let content = reply["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut sse = String::new();
+    let chars: Vec<char> = content.chars().collect();
+    for piece in chars.chunks(4) {
+        let text: String = piece.iter().collect();
+        sse.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": text}}]})
+        ));
+    }
+    sse.push_str(&format!(
+        "data: {}\n\n",
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    ));
+    sse.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [], "usage": reply["usage"]})
+    ));
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        sse,
+    )
+        .into_response()
+}
+
+fn mock_reply(body: Value) -> Value {
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
     let has_tools = body
         .get("tools")
@@ -103,10 +149,10 @@ async fn mock_chat(Json(body): Json<Value>) -> Json<Value> {
     } else {
         json!({"role": "assistant", "content": "The Medici are central [n1]."})
     };
-    Json(json!({
+    json!({
         "choices": [{"message": message, "finish_reason": if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" }}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5}
-    }))
+    })
 }
 
 async fn mock_server() -> (String, Arc<AtomicUsize>) {
@@ -935,6 +981,118 @@ async fn retrieval_only_skips_chat_consent_but_not_embedder_consent() {
         Err(LabError::ConsentRequired(_))
     ));
     assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn streamed_runs_report_steps_and_text_and_match_plain_runs() {
+    use super::rag::{RunEvent, run_with_events};
+
+    let (base, _) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let chat = client(&base);
+    let inputs = |mode| RunInputs {
+        graph: graph.clone(),
+        db_path: "/tmp/test.db".into(),
+        question: "Medici family".into(),
+        mode,
+        settings: settings(false),
+        params: RagParams::default(),
+        chat: chat.clone(),
+        embedder: None,
+        remote: false,
+        mcp: None,
+    };
+    for mode in [RagMode::Text, RagMode::Agentic] {
+        let plain = rag::run(inputs(mode)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let streamed = run_with_events(inputs(mode), Some(tx)).await;
+        assert!(streamed.error.is_none(), "{:?}", streamed.error);
+        assert_eq!(streamed.answer, plain.answer, "{mode:?}");
+        assert_eq!(streamed.usage, plain.usage, "{mode:?}");
+        let mut steps = Vec::new();
+        let mut text = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RunEvent::Step(step) => steps.push(step.name),
+                RunEvent::Text { text: t } => text.push_str(&t),
+            }
+        }
+        assert_eq!(
+            steps,
+            streamed
+                .steps
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            text, streamed.answer,
+            "the text events add up to the answer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn execute_run_with_events_streams_and_still_stores_the_run() {
+    let (base, _) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let runs = tempfile::tempdir().unwrap();
+    let service = tui_service(&base, runs.path(), false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (run, _) = service
+        .execute_run(
+            graph,
+            "/db".into(),
+            "Medici family",
+            RagMode::Text,
+            &settings(false),
+            &RagParams::default(),
+            false,
+            Some(tx),
+        )
+        .await
+        .unwrap();
+    let mut events = 0;
+    while rx.try_recv().is_ok() {
+        events += 1;
+    }
+    assert!(events > run.steps.len(), "steps and text events");
+    assert_eq!(
+        service.runs.list("/db", 10).len(),
+        1,
+        "a streamed run is stored"
+    );
+}
+
+#[tokio::test]
+async fn streaming_falls_back_when_the_server_does_not_stream() {
+    let (base, calls) = mock_server().await;
+    let chat = client(&base);
+    for model in ["mock-chat", "mock-ignores-stream", "mock-refuses-stream"] {
+        let mut pieces = Vec::new();
+        let reply = chat
+            .chat_stream(
+                &ChatRequest {
+                    model: model.into(),
+                    system: None,
+                    messages: vec![Message::user("hello")],
+                    tools: Vec::new(),
+                    max_tokens: 50,
+                    temperature: None,
+                },
+                &mut |t: &str| pieces.push(t.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text(), "The Medici are central [n1].", "{model}");
+        assert_eq!(pieces.concat(), reply.text(), "{model}");
+        assert_eq!(reply.usage.output_tokens, 5, "{model}");
+        if model == "mock-chat" {
+            assert!(pieces.len() > 1, "a streaming server sends pieces");
+        }
+    }
+    // The refusing server is asked twice: streamed, then plain.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 /// Polls the screen until `done` holds, collecting timeline records.

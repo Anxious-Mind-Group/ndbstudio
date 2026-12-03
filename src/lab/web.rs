@@ -22,6 +22,13 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager,
     tower::{StreamableHttpServerConfig, StreamableHttpService},
 };
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -30,7 +37,7 @@ use super::communities::{self, BuildOptions};
 use super::evals::{EvalCell, EvalSet, ModeSummary, summarize};
 use super::ingest::EmbedRequest;
 use super::mcp_server::{self, LabMcpServer};
-use super::rag::{self, RagMode, RagParams, RagRun, RunSettings};
+use super::rag::{self, RagMode, RagParams, RagRun, RunEvent, RunSettings};
 use super::service::{EvalSetInput, LabError, LabEvent, LabService};
 use super::tools::GraphTools;
 use crate::workbench::WorkbenchState;
@@ -67,6 +74,7 @@ pub async fn router(
         .route("/api/lab/status", get(status))
         .route("/api/lab/providers/{id}/models", get(models))
         .route("/api/lab/run", post(run))
+        .route("/api/lab/run/stream", post(run_stream))
         .route("/api/lab/compare", post(compare))
         .route("/api/lab/runs", get(list_runs))
         .route("/api/lab/runs/{id}", get(get_run))
@@ -342,11 +350,123 @@ async fn execute_run(
             settings,
             params,
             allow_remote,
+            None,
         )
         .await
         .map_err(lab_error)?;
     state.record(event).await;
     Ok(run)
+}
+
+/// `/api/lab/run` as server-sent events: `step` as each step ends, `text`
+/// as the answer is written, then `done` with the stored run. The run lives
+/// inside the response stream: a client that disconnects (Cancel) drops it,
+/// and nothing is stored, as with `/api/lab/run`.
+async fn run_stream(
+    State(state): State<LabState>,
+    Json(request): Json<RunRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, WebError> {
+    if request.question.trim().is_empty() {
+        return Err(bad_request("the question is empty"));
+    }
+    // Consent and setup errors are answered as plain HTTP errors, before
+    // the stream starts.
+    state
+        .service
+        .check_consent(
+            &request.settings,
+            &request.params,
+            &[request.mode],
+            request.allow_remote,
+        )
+        .await
+        .map_err(lab_error)?;
+    let (graph, db_path) = state.graph().await?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let run: RunFuture = Box::pin(async move {
+        let outcome = state
+            .service
+            .execute_run(
+                graph,
+                db_path,
+                &request.question,
+                request.mode,
+                &request.settings,
+                &request.params,
+                request.allow_remote,
+                Some(tx),
+            )
+            .await;
+        match outcome {
+            Ok((run, event)) => {
+                state.record(event).await;
+                Ok(run)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    });
+    let stream = futures_util::stream::unfold(
+        StreamState {
+            run: Some(run),
+            rx,
+            tail: VecDeque::new(),
+        },
+        next_run_event,
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+type RunFuture = Pin<Box<dyn Future<Output = Result<RagRun, String>> + Send>>;
+
+struct StreamState {
+    run: Option<RunFuture>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<RunEvent>,
+    tail: VecDeque<Event>,
+}
+
+fn sse_event(name: &str, data: &impl Serialize) -> Event {
+    Event::default()
+        .event(name)
+        .json_data(data)
+        .unwrap_or_else(|_| Event::default().event("error").data("{}"))
+}
+
+fn run_event(event: RunEvent) -> Event {
+    match &event {
+        RunEvent::Step(step) => sse_event("step", step),
+        RunEvent::Text { text } => sse_event("text", &json!({ "text": text })),
+    }
+}
+
+async fn next_run_event(mut s: StreamState) -> Option<(Result<Event, Infallible>, StreamState)> {
+    enum Next {
+        Event(RunEvent),
+        Finished(Box<Result<RagRun, String>>),
+    }
+    loop {
+        if let Some(event) = s.tail.pop_front() {
+            return Some((Ok(event), s));
+        }
+        let run = s.run.as_mut()?;
+        let next = tokio::select! {
+            biased;
+            Some(event) = s.rx.recv() => Next::Event(event),
+            outcome = run => Next::Finished(Box::new(outcome)),
+        };
+        match next {
+            Next::Event(event) => return Some((Ok(run_event(event)), s)),
+            Next::Finished(outcome) => {
+                s.run = None;
+                while let Ok(event) = s.rx.try_recv() {
+                    s.tail.push_back(run_event(event));
+                }
+                s.tail.push_back(match *outcome {
+                    Ok(run) => sse_event("done", &run),
+                    Err(message) => sse_event("error", &json!({ "error": message })),
+                });
+            }
+        }
+    }
 }
 
 // ── Evaluation sets ─────────────────────────────────────────────────────────

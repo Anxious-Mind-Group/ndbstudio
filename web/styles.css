@@ -2311,3 +2311,12 @@ input:not([type="checkbox"]):not([type="radio"]) {
 .lab-eval-editor { font-family: var(--mono); font-size: 0.82rem; width: 100%; min-height: 180px; }
 .lab-eval-misses { margin-top: 8px; font-size: 0.85rem; }
 .lab-eval-misses ul { margin: 6px 0 0; padding-left: 18px; }
+
+/* Streaming: the card of the run in progress. */
+.lab-live-steps { list-style: none; margin: 0; padding: 0; font-size: 0.8rem; display: grid; gap: 2px; }
+.lab-live-steps .lab-wf-name { font-weight: 600; }
+.lab-live-answer { white-space: pre-wrap; }
+.lab-live-answer::after { content: "▍"; color: var(--accent); animation: lab-caret 1s steps(1) infinite; }
+@keyframes lab-caret { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .lab-live-answer::after { animation: none; } }
+

@@ -292,23 +292,27 @@ impl LabService {
         settings: &RunSettings,
         params: &RagParams,
         allow_remote: bool,
+        events: Option<rag::RunEvents>,
     ) -> LabResult<(RagRun, LabEvent)> {
         if question.trim().is_empty() {
             return Err(LabError::BadRequest("the question is empty".into()));
         }
         let (chat, embedder, remote) = self.prepare(settings, params, mode, allow_remote).await?;
-        let run = rag::run(RunInputs {
-            graph,
-            db_path,
-            question: question.to_string(),
-            mode,
-            settings: settings.clone(),
-            params: params.clone(),
-            chat,
-            embedder,
-            remote,
-            mcp: Some(&self.hub),
-        })
+        let run = rag::run_with_events(
+            RunInputs {
+                graph,
+                db_path,
+                question: question.to_string(),
+                mode,
+                settings: settings.clone(),
+                params: params.clone(),
+                chat,
+                embedder,
+                remote,
+                mcp: Some(&self.hub),
+            },
+            events,
+        )
         .await;
         let stored = self.runs.append(&run);
         let mut summary = match &run.error {

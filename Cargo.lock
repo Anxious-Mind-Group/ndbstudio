@@ -2259,6 +2259,7 @@ dependencies = [
  "axum",
  "chrono",
  "crossterm",
+ "futures-util",
  "nopaldb",
  "pretty_assertions",
  "ratatui",
