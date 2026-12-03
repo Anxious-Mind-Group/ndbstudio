@@ -26,8 +26,9 @@ use crate::workbench::WorkbenchState;
 
 #[derive(Clone)]
 enum GraphSource {
+    /// The graph open in the web workbench at the time of each call.
     Workbench(Arc<RwLock<WorkbenchState>>),
-    #[cfg(test)]
+    /// One graph for the life of the server (the TUI's database).
     Fixed(Box<nopaldb::Graph>),
 }
 
@@ -43,7 +44,6 @@ impl LabMcpServer {
         }
     }
 
-    #[cfg(test)]
     pub fn fixed(graph: nopaldb::Graph) -> Self {
         LabMcpServer {
             source: GraphSource::Fixed(Box::new(graph)),
@@ -53,7 +53,6 @@ impl LabMcpServer {
     async fn graph(&self) -> Option<nopaldb::Graph> {
         match &self.source {
             GraphSource::Workbench(workbench) => workbench.read().await.graph_handle(),
-            #[cfg(test)]
             GraphSource::Fixed(graph) => Some((**graph).clone()),
         }
     }
@@ -161,6 +160,29 @@ pub fn token_matches(presented: &str, expected: &str) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Serves `graph` at `/mcp` on `listener`, behind the bearer token, until
+/// `shutdown` resolves. Used by the TUI, which has no web server of its own.
+pub async fn serve_graph(
+    graph: nopaldb::Graph,
+    listener: tokio::net::TcpListener,
+    token: Arc<String>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager,
+        tower::{StreamableHttpServerConfig, StreamableHttpService},
+    };
+    let service = StreamableHttpService::new(
+        move || Ok(LabMcpServer::fixed(graph.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = super::web::mcp_routes(service, token);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 #[cfg(test)]

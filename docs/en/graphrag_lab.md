@@ -1,6 +1,7 @@
-# GraphRAG lab (web)
+# GraphRAG lab (web and TUI)
 
-The lab is a workspace tab of the web workbench for trying retrieval-augmented
+The lab is a workspace tab of the web workbench, and a TUI screen (`:lab`),
+for trying retrieval-augmented
 generation over the open database: pick a model, ask a question, compare
 retrieval strategies side by side and see which nodes reached the model.
 
@@ -8,6 +9,7 @@ It is behind the `lab` cargo feature, which is off by default:
 
 ```sh
 cargo run --features lab -- --web path/to/graph.db
+cargo run --features lab -- path/to/graph.db     # TUI, then :lab
 ```
 
 Without the feature the binary has no HTTP client, no MCP and no lab routes;
@@ -70,7 +72,38 @@ timeline as `lab: …` entries, which are not re-runnable as NQL.
 
 Reasoning models (qwen3, deepseek-r1…) spend tokens thinking before they
 answer; if a run reports that the model stopped at the token limit, raise
-"max tokens".
+"max tokens". The default chat model avoids models whose name says they
+reason.
+
+### Stored vectors
+
+The engine cannot list embedding tags, so the lab probes a sample of up to 24
+nodes with each local embedding model (and with the tag typed in "Vector tag in
+the database"). With that:
+- if you have not picked an embeddings model, the one with vectors in the
+  database is used;
+- if you pick one with no vectors, the lab warns that vector search will find
+  nothing;
+- under the modes it says which ones will fail with the current data (no
+  vectors, no full-text index or no reports).
+
+A comparison sends one request per mode, so each card fills in as soon as its
+run is done. **Cancel** cuts the run in flight: the server drops it and it
+is not stored in the history. Runs already done are kept.
+
+With two or more runs, a table sums up time, model calls, tokens, seeds,
+shared seeds, context nodes and cited nodes. The cards line up their sections
+and each seed is marked "in all" (every mode picked it) or "only here" (only
+that mode did).
+
+While the Lab tab is active, the NQL editor and the schema sidebar are hidden
+so the comparison gets the whole width; "Show editor & schema" brings them
+back.
+
+The types the lab writes (`Community`, `Report`, `IN_COMMUNITY`, `PARENT_OF`,
+`SUMMARIZES`) are kept apart: the schema groups them under "GraphRAG
+artifacts", suggested queries leave them out, and the graph hides them unless
+"Show lab nodes" is ticked or they are part of a run's context.
 
 ## MCP
 
@@ -102,6 +135,34 @@ never add one.
 
 Their tools are offered to the model as `mcp__<server>__<tool>` when the server
 is ticked in the lab.
+
+## TUI
+
+`:lab` opens the lab full screen; `:lab <command>` opens it and runs the
+command. It uses the same service as the web: the same stored runs,
+providers and MCP `lab.json`. Writes (embeddings, indexes, communities,
+reports) are recorded in the timeline and refresh the schema panel.
+
+| Key | Action |
+|---|---|
+| `i` or `/` | type the question (Enter asks) |
+| `r` / Enter | ask with the ticked modes |
+| Tab | Question → Modes → Runs → Detail |
+| space | tick or untick a mode |
+| `m` / `e` | pick the chat / embeddings model |
+| `1`–`5`, `h`/`l` | Answer, Trace, Context, Seeds, Tools |
+| `g` | open the picked node in the Graph panel |
+| `H` | stored runs of this database |
+| `?` | help with every command |
+| `q` / Esc | back to the editor (the lab keeps its state) |
+
+Commands (`:` inside the lab): `ask`, `model`, `modes`, `set`,
+`prep embed|fulltext|communities|reports`, `mcp`, `mcp serve [addr]`,
+`mcp stop`, `history`, `status`, `consent`.
+
+`mcp serve` starts a read-only MCP server on loopback (`127.0.0.1:3738` by
+default) with a fresh token and shows the Claude Code command. Before anything
+goes to a remote model, the TUI asks once per session (y/n).
 
 ## Security notes
 

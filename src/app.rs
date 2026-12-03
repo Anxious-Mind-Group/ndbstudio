@@ -39,6 +39,8 @@ pub enum Mode {
     Session,
     Help,
     Palette,
+    /// The GraphRAG lab screen (`:lab`).
+    Lab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +160,8 @@ pub struct App {
     pending_query: Option<PendingQuery>,
     rerun_queue: VecDeque<QueuedRun>,
     quit_requested: bool,
+
+    lab: crate::tui_lab::LabScreen,
 }
 
 impl App {
@@ -222,6 +226,7 @@ impl App {
             pending_query: None,
             rerun_queue: VecDeque::new(),
             quit_requested: false,
+            lab: crate::tui_lab::LabScreen::new(),
         };
 
         if app.session_v2_enabled {
@@ -421,6 +426,7 @@ impl App {
             Mode::Session => self.handle_session_mode(key),
             Mode::Help => self.handle_help_mode(key),
             Mode::Palette => self.handle_palette_mode(key),
+            Mode::Lab => self.handle_lab_key(key),
         }
     }
 
@@ -950,6 +956,10 @@ impl App {
             self.status_message = "Empty query".to_string();
             return Ok(());
         }
+        if is_lab_entry(&query) {
+            self.status_message = LAB_ENTRY_MESSAGE.to_string();
+            return Ok(());
+        }
 
         let cache_key = build_query_hash(
             &query,
@@ -1005,6 +1015,11 @@ impl App {
         let cmd = self.command_buffer.trim().to_string();
 
         match cmd.as_str() {
+            "lab" => self.open_lab(),
+            _ if cmd.starts_with("lab ") => {
+                let line = cmd.trim_start_matches("lab ").to_string();
+                self.lab_command(&line);
+            }
             "q" | "quit" => {
                 self.persist_session_data();
                 self.quit_requested = true;
@@ -1565,7 +1580,88 @@ impl App {
     pub fn tick(&mut self) -> Result<()> {
         self.poll_pending_query()?;
         self.maybe_run_next_queued()?;
+        self.poll_lab();
         Ok(())
+    }
+
+    pub fn lab_screen(&self) -> &crate::tui_lab::LabScreen {
+        &self.lab
+    }
+
+    fn open_lab(&mut self) {
+        match self.lab.open(self.graph.clone(), &self.db_path) {
+            Ok(()) => {
+                self.mode = Mode::Lab;
+                self.status_message = "Lab · q returns to the editor".to_string();
+            }
+            Err(err) => self.status_message = err,
+        }
+    }
+
+    /// `:lab <command>`: runs a lab command, opening the lab when needed.
+    fn lab_command(&mut self, line: &str) {
+        if !self.lab.is_open()
+            && let Err(err) = self.lab.open(self.graph.clone(), &self.db_path)
+        {
+            self.status_message = err;
+            return;
+        }
+        let reply = self.lab.command(line);
+        self.mode = Mode::Lab;
+        if !reply.is_empty() {
+            self.status_message = reply;
+        }
+    }
+
+    fn handle_lab_key(&mut self, key: KeyEvent) -> Result<()> {
+        match self.lab.handle_key(key) {
+            crate::tui_lab::LabOutcome::Stay => {}
+            crate::tui_lab::LabOutcome::Close => {
+                self.mode = Mode::Normal;
+                self.status_message = "Left the lab (:lab reopens it)".to_string();
+            }
+            crate::tui_lab::LabOutcome::FocusNode(node_id) => {
+                self.side_panel = SidePanel::Graph;
+                let _ = self.refresh_graph_view();
+                self.mode = Mode::Normal;
+                self.status_message = if self.graph_view.focus_by_id(&node_id) {
+                    format!("Graph focused on {node_id} · :lab returns to the lab")
+                } else {
+                    format!("{node_id} is not in the current graph view · :lab returns to the lab")
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Records finished lab work in the timeline and refreshes the schema
+    /// after writes.
+    fn poll_lab(&mut self) {
+        for record in self.lab.poll() {
+            let writes = !matches!(record.change, ChangeKind::Read);
+            if writes {
+                self.db_revision = self.db_revision.saturating_add(1);
+                if matches!(record.change, ChangeKind::SchemaWrite) {
+                    self.schema_revision = self.schema_revision.saturating_add(1);
+                }
+                let _ = self.sync_schema_after_write();
+            }
+            if self.session_v2_enabled {
+                self.session_state.record_success(
+                    RunMode::Run,
+                    None,
+                    record.change,
+                    record.labels,
+                    record.edge_types,
+                    Vec::new(),
+                    &record.label,
+                    &record.summary,
+                    record.rows,
+                    record.ms,
+                );
+                self.persist_session_data();
+            }
+        }
     }
 
     fn poll_pending_query(&mut self) -> Result<()> {
@@ -1878,6 +1974,9 @@ impl App {
         let Some(last) = self.session_state.timeline.last() else {
             return Ok("Timeline is empty".to_string());
         };
+        if is_lab_entry(&last.query) {
+            return Ok(LAB_ENTRY_MESSAGE.to_string());
+        }
         self.editor.set_content(last.query.clone());
         let run_mode = last.run_mode;
         self.execute_query_with_mode(run_mode)?;
@@ -1914,6 +2013,9 @@ impl App {
             return Ok(format!("Timeline entry {} not found", idx));
         };
         let query = entry.query.clone();
+        if is_lab_entry(&query) {
+            return Ok(LAB_ENTRY_MESSAGE.to_string());
+        }
         let run_mode = mode_override.unwrap_or(entry.run_mode);
         self.editor.set_content(query);
         self.execute_query_with_mode(run_mode)?;
@@ -2113,7 +2215,10 @@ impl App {
         if self.pending_query.is_some() {
             return Ok(());
         }
-        let Some(next) = self.rerun_queue.pop_front() else {
+        // Lab entries in the timeline are not NQL; skip them.
+        let Some(next) =
+            std::iter::from_fn(|| self.rerun_queue.pop_front()).find(|run| !is_lab_entry(&run.query))
+        else {
             return Ok(());
         };
         self.editor.set_content(next.query);
@@ -2529,6 +2634,10 @@ impl App {
             PaletteAction::RerunTimeline(recent_idx) => {
                 let recent = self.session_state.recent_timeline(200);
                 if let Some(e) = recent.get(recent_idx) {
+                    if is_lab_entry(&e.query) {
+                        self.status_message = LAB_ENTRY_MESSAGE.to_string();
+                        return Ok(());
+                    }
                     let query = e.query.clone();
                     self.editor.set_content(query);
                     self.execute_query_with_mode(e.run_mode)?;
@@ -2627,6 +2736,13 @@ impl App {
             "  :history   open history view".to_string(),
             "  :q         quit".to_string(),
         ];
+        if !crate::tui_lab::HELP_LINES.is_empty() {
+            out.push(String::new());
+            out.push("## GraphRAG lab".to_string());
+            out.push("  :lab       open the lab (q inside it returns here)".to_string());
+            out.push("  :lab <cmd> run a lab command, e.g. :lab prep embed Family".to_string());
+            out.extend(crate::tui_lab::HELP_LINES.iter().map(|line| line.to_string()));
+        }
         if !self.session_v2_enabled {
             out.push(String::new());
             out.push("  Note: Session v2 is disabled in this run.".to_string());
@@ -2673,6 +2789,9 @@ impl App {
         let Some((query, run_mode)) = self.selected_session_item() else {
             return Ok("No item selected".to_string());
         };
+        if is_lab_entry(&query) {
+            return Ok(LAB_ENTRY_MESSAGE.to_string());
+        }
         self.editor.set_content(query);
         self.mode = Mode::Normal;
         self.execute_query_with_mode(run_mode)?;
@@ -2687,6 +2806,9 @@ impl App {
         let Some((query, _)) = self.selected_session_item() else {
             return Ok("No item selected".to_string());
         };
+        if is_lab_entry(&query) {
+            return Ok(LAB_ENTRY_MESSAGE.to_string());
+        }
         self.editor.set_content(query);
         self.mode = Mode::Normal;
         Ok("Loaded selected item into editor".to_string())
@@ -3288,6 +3410,13 @@ struct ResultCache {
     entries: HashMap<String, CachedQueryResult>,
     metrics: CacheMetrics,
 }
+
+/// Timeline entries written by the lab (`lab: …`); they are not NQL.
+fn is_lab_entry(query: &str) -> bool {
+    query.trim_start().starts_with("lab: ")
+}
+
+const LAB_ENTRY_MESSAGE: &str = "Lab entries are not NQL; open the lab with :lab and see its history (H)";
 
 impl ResultCache {
     fn new(capacity: usize) -> Self {

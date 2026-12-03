@@ -26,6 +26,7 @@ mod app;
 mod lab;
 mod engine;
 mod session;
+mod tui_lab;
 mod ui;
 mod workbench;
 #[cfg(feature = "web")]

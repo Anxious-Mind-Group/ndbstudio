@@ -42,6 +42,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_main_view(f, app);
             palette::draw(f, app);
         }
+        Mode::Lab => {
+            app.lab_screen().draw(f, f.area());
+        }
         _ => {
             draw_main_view(f, app);
         }
@@ -140,6 +143,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App) {
         Mode::Session => Span::styled(" SESSION ", Style::default().bg(Color::Cyan).fg(BG)),
         Mode::Help => Span::styled(" HELP ", Style::default().bg(Color::LightBlue).fg(BG)),
         Mode::Palette => Span::styled(" PALETTE ", Style::default().bg(Color::Magenta).fg(FG)),
+        Mode::Lab => Span::styled(" LAB ", Style::default().bg(ACCENT).fg(BG)),
     };
 
     let status_text = Line::from(vec![
@@ -201,6 +205,7 @@ impl App {
             Mode::Session => "SESSION",
             Mode::Help => "HELP",
             Mode::Palette => "PALETTE",
+            Mode::Lab => "LAB",
         }
     }
 

@@ -316,9 +316,12 @@ async function openDatabase(dbPath) {
     await refreshWorkbench(nextPath);
     if (state.workspace.projectOpen) {
       setNavView("workbench");
+      // The file name is enough here; the full path stays in the tooltip.
+      const fileName = nextPath.split(/[\\/]/).filter(Boolean).pop() || nextPath;
       els.runSummary.textContent = previousPath && previousPath !== nextPath
-        ? `Opened ${nextPath} and restored session state.`
-        : `Opened ${nextPath}.`;
+        ? `Opened ${fileName} and restored session state.`
+        : `Opened ${fileName}.`;
+      els.runSummary.title = nextPath;
       els.launcherStatus.textContent = `Opened ${nextPath}.`;
       setStatus("ready", "accent");
     } else {
@@ -720,6 +723,11 @@ els.sidebarToggle.addEventListener("click", () => {
   state.uiPrefs.sidebarCollapsed = !state.uiPrefs.sidebarCollapsed;
   saveUiPrefs();
   renderSidebar();
+});
+
+els.graphShowLabNodes?.addEventListener("change", (event) => {
+  state.uiPrefs.graphShowLabNodes = event.target.checked;
+  renderGraphPane();
 });
 
 els.graphTypeFilter.addEventListener("change", (event) => {

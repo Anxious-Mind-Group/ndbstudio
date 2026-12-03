@@ -19,6 +19,14 @@
   global, agentic), run history, and MCP in both directions (the open database
   at `/mcp`, external MCP servers for the agentic mode). See
   `docs/en/graphrag_lab.md`.
+- GraphRAG lab in the TUI (`:lab`, same `lab` feature): full-screen screen
+  with mode comparison, per-run trace, context and seed lists that open nodes
+  in the Graph panel, community and embedding preparation, MCP clients, and
+  `mcp serve` to expose the open database over MCP (loopback, token). It
+  shares runs and settings with the web lab.
+- Lab: the stored vectors are detected and pick the embeddings model when none
+  was chosen; a model with no vectors in the database gets a warning, and the
+  modes that will fail with the current data are named before running.
 - Write results show `edges_updated`, `nodes_unchanged` and `matched` (upsert).
 - NQL highlighting knows `upsert`, `unique`, `distinct`, `taxonomy`, `hybrid`,
   `in_community` and `instanceof`; the TUI and the web editor share one list.
@@ -38,6 +46,26 @@
 - Web: the Cancel/Close buttons of the project, reference and finding dialogs
   did nothing (two conflicting modal helpers). There is now one helper; Escape
   closes the open dialog and focus moves into it.
+
+- Web usability and accessibility review:
+  - Lab: the question comes first; a comparison runs one mode at a time with
+    progress and a Cancel button; failed runs are shown in red instead of an
+    empty card; citations carry the node name; the MCP token is hidden until
+    asked for; the default chat model avoids reasoning models.
+  - Dialogs keep focus inside, return it on close and are labelled by their
+    title.
+  - Error toasts stay 10 s (or until closed) and are announced; status lines
+    are live regions; every form control has a label.
+  - Contrast: focus ring, active tab, error text, field borders and dark-theme
+    secondary text reach WCAG AA; the dark theme no longer paints the lab's
+    text buttons as primary buttons.
+  - Narrow windows show the schema sidebar after the workspace.
+  - Lab: the tab takes the whole width (editor and schema hidden, one click
+    brings them back); comparisons get a summary table, aligned cards and
+    seeds marked as shared by every mode or unique to one.
+  - The lab's own node and edge types (communities, reports) are grouped
+    apart in the schema, left out of suggested queries and hidden in the graph
+    unless asked for or part of a run's context.
 
 ### Removed
 - `sketch` and `commit` from editor highlighting (the engine rejects them).

@@ -537,25 +537,14 @@ async fn provider_lists_models_from_mock() {
 
 /// Serves `graph` as the lab MCP server behind a bearer token; returns the URL.
 async fn serve_mcp(graph: Graph, token: &str) -> String {
-    use rmcp::transport::streamable_http_server::{
-        session::local::LocalSessionManager,
-        tower::{StreamableHttpServerConfig, StreamableHttpService},
-    };
-    let service = StreamableHttpService::new(
-        move || Ok(super::mcp_server::LabMcpServer::fixed(graph.clone())),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-    let app =
-        Router::new()
-            .nest_service("/mcp", service)
-            .layer(axum::middleware::from_fn_with_state(
-                Arc::new(token.to_string()),
-                super::web::require_bearer,
-            ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let token = Arc::new(token.to_string());
+    tokio::spawn(async move {
+        super::mcp_server::serve_graph(graph, listener, token, std::future::pending())
+            .await
+            .unwrap()
+    });
     format!("http://{addr}/mcp")
 }
 
@@ -707,4 +696,269 @@ async fn retrieval_skips_community_and_report_nodes() {
             "{mode:?} walked lab edges"
         );
     }
+}
+
+// ── TUI lab ───────────────────────────────────────────────────────────────
+
+fn tui_service(
+    base: &str,
+    runs_dir: &std::path::Path,
+    with_remote: bool,
+) -> super::service::LabService {
+    let mut providers = vec![ProviderConfig {
+        id: "ollama".into(),
+        label: "Mock".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: base.into(),
+        api_key: None,
+        remote: false,
+        supports_embeddings: true,
+    }];
+    if with_remote {
+        providers.push(ProviderConfig {
+            id: "hosted".into(),
+            label: "Hosted mock".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: base.into(),
+            api_key: None,
+            remote: true,
+            supports_embeddings: false,
+        });
+    }
+    super::service::LabService {
+        providers: Arc::new(providers),
+        hub: super::mcp_client::McpHub::new(runs_dir.join("lab.json")),
+        runs: Arc::new(super::runs::RunStore::new(runs_dir.join("runs"))),
+    }
+}
+
+#[tokio::test]
+async fn stored_vector_tags_follow_what_was_embedded() {
+    let (base, _) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let runs = tempfile::tempdir().unwrap();
+    let service = tui_service(&base, runs.path(), false);
+
+    // `mock-embed` looks like an embedding model, so it is probed; nothing yet.
+    assert!(service.stored_vector_tags(&graph, &[]).await.is_empty());
+
+    ingest::embed_label(
+        &graph,
+        &client(&base),
+        &EmbedRequest {
+            label: "Family".into(),
+            properties: vec!["bio".into()],
+            provider: "ollama".into(),
+            model: "mock-embed".into(),
+            db_model: None,
+            batch_size: 8,
+            limit: 1000,
+            only_missing: true,
+            allow_remote: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tags = service
+        .stored_vector_tags(&graph, &["custom-tag".to_string()])
+        .await;
+    assert_eq!(tags.len(), 1, "{tags:?}");
+    let tag = &tags[0];
+    assert_eq!(tag.tag, "mock-embed");
+    assert_eq!(tag.provider.as_deref(), Some("ollama"));
+    assert_eq!(tag.dimension, DIM);
+    assert!(tag.found > 0 && tag.found == tag.sampled, "{tag:?}");
+}
+
+/// Polls the screen until `done` holds, collecting timeline records.
+async fn pump(
+    screen: &mut super::tui::LabScreen,
+    records: &mut Vec<crate::tui_lab::LabRecord>,
+    done: impl Fn(&super::tui::LabScreen) -> bool,
+) {
+    for _ in 0..400 {
+        records.extend(screen.poll());
+        if done(screen) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the lab did not finish in time");
+}
+
+fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+}
+
+#[tokio::test]
+async fn tui_lab_prepares_compares_records_and_links_nodes() {
+    use crate::tui_lab::LabOutcome;
+    use crossterm::event::KeyCode;
+
+    let (base, _) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut screen = super::tui::LabScreen::with_service(tui_service(&base, store.path(), false));
+    let mut records = Vec::new();
+    screen.open(graph.clone(), "/tmp/florentine.db").unwrap();
+    // Local models are listed on open and become the defaults.
+    pump(&mut screen, &mut records, |s| {
+        s.test_state().0 == "mock-chat"
+    })
+    .await;
+
+    screen.command("prep embed Family name,bio");
+    pump(&mut screen, &mut records, |s| !s.test_state().3).await;
+    assert!(
+        records
+            .iter()
+            .any(|r| r.label.starts_with("lab: embed Family")
+                && matches!(r.change, crate::session::ChangeKind::DataWrite)),
+        "{records:?}"
+    );
+
+    assert!(
+        screen
+            .command("modes vector,hybrid+ppr")
+            .contains("hybrid+ppr")
+    );
+    assert!(screen.command("modes nonsense").contains("unknown mode"));
+    assert!(screen.command("set k 5").contains("k = 5"));
+    assert!(screen.command("set k zero").contains("not valid"));
+    screen.command("ask Who married the Medici?");
+    pump(&mut screen, &mut records, |s| !s.test_state().3).await;
+    let (_, runs, _, _, _) = screen.test_state();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|r| r.error.is_none()), "{runs:?}");
+    assert_eq!(runs[1].mode, RagMode::HybridPpr);
+    let context = runs[0].context_node_ids.clone();
+    assert!(!context.is_empty());
+    let runs_recorded = records
+        .iter()
+        .filter(|r| r.label.starts_with("lab: "))
+        .count();
+    assert!(runs_recorded >= 3, "embed + two runs: {records:?}");
+
+    // Context tab, then `g` on the first node hands it to the Graph panel.
+    screen.handle_key(key(KeyCode::Char('3')));
+    screen.handle_key(key(KeyCode::Tab));
+    match screen.handle_key(key(KeyCode::Char('g'))) {
+        LabOutcome::FocusNode(id) => assert!(context.contains(&id), "{id}"),
+        other => panic!("expected a node, got {other:?}"),
+    }
+
+    // The screen renders runs, the trace and the header.
+    let backend = ratatui::backend::TestBackend::new(140, 40);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    screen.handle_key(key(KeyCode::Char('2')));
+    terminal.draw(|f| screen.draw(f, f.area())).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        text.contains("LAB") && text.contains("hybrid+ppr") && text.contains("█"),
+        "{text}"
+    );
+
+    // History reads the stored runs back.
+    screen.handle_key(key(KeyCode::Char('H')));
+    let (_, runs, _, _, history) = screen.test_state();
+    assert!(history && runs.len() == 2);
+    assert_eq!(
+        screen.handle_key(key(KeyCode::Char('q'))),
+        LabOutcome::Close
+    );
+}
+
+#[tokio::test]
+async fn tui_lab_asks_before_sending_to_a_remote_model() {
+    use crossterm::event::KeyCode;
+
+    let (base, calls) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut screen = super::tui::LabScreen::with_service(tui_service(&base, store.path(), true));
+    let mut records = Vec::new();
+    screen.open(graph, "/tmp/florentine.db").unwrap();
+    pump(&mut screen, &mut records, |s| !s.test_state().0.is_empty()).await;
+    assert!(
+        screen
+            .command("model chat hosted/mock-chat")
+            .contains("hosted/mock-chat")
+    );
+    screen.command("model embed none");
+    screen.command("modes text");
+
+    screen.command("ask Who are the Medici?");
+    pump(&mut screen, &mut records, |s| s.test_state().2).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nothing sent before consent"
+    );
+    screen.handle_key(key(KeyCode::Char('n')));
+    let (_, runs, pending, _, _) = screen.test_state();
+    assert!(!pending && runs.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    screen.command("ask Who are the Medici?");
+    pump(&mut screen, &mut records, |s| s.test_state().2).await;
+    screen.handle_key(key(KeyCode::Char('y')));
+    pump(&mut screen, &mut records, |s| {
+        s.test_state().1.len() == 1 && !s.test_state().3
+    })
+    .await;
+    let (_, runs, _, _, _) = screen.test_state();
+    assert!(runs[0].remote && runs[0].error.is_none(), "{runs:?}");
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn tui_lab_serves_the_database_over_mcp() {
+    use rmcp::ServiceExt;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let (base, _) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut screen = super::tui::LabScreen::with_service(tui_service(&base, store.path(), false));
+    screen.open(graph, "/tmp/florentine.db").unwrap();
+
+    assert!(screen.command("mcp serve 0.0.0.0:0").contains("loopback"));
+    let reply = screen.command("mcp serve 127.0.0.1:0");
+    let url = reply
+        .split_whitespace()
+        .find(|w| w.starts_with("http://127.0.0.1:"))
+        .expect("url in the reply")
+        .to_string();
+    let token = reply
+        .split("Bearer ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('"')
+        .to_string();
+
+    let anonymous = StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        StreamableHttpClientTransportConfig::with_uri(url.clone()),
+    );
+    assert!(
+        ().serve(anonymous).await.is_err(),
+        "no token must be refused"
+    );
+    let transport = StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+    );
+    let client = ().serve(transport).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(tools.iter().any(|t| t.name == "nql_query"));
+    client.cancel().await.unwrap();
+    assert_eq!(screen.command("mcp stop"), "MCP server stopped");
 }
