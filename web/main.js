@@ -207,6 +207,8 @@ const els = {
   viewTimeline: document.getElementById("viewTimeline"),
   viewDetail: document.getElementById("viewDetail"),
   viewFindings: document.getElementById("viewFindings"),
+  tabLab: document.getElementById("tabLab"),
+  viewLab: document.getElementById("viewLab"),
 };
 
 function loadUiPrefs() {
@@ -250,24 +252,7 @@ function showToast(message) {
   setTimeout(() => toast.remove(), 2000);
 }
 
-// W22: Modal dialog helpers
-function showModal(html, onClose) {
-  els.modalContainer.innerHTML = `<div class="modal-overlay"><div class="modal-dialog">${html}</div></div>`;
-  els.modalContainer.querySelector(".modal-overlay").addEventListener("click", (e) => {
-    if (e.target === e.currentTarget) closeModal();
-  });
-  const cancelBtn = els.modalContainer.querySelector("[data-action='cancel']");
-  if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
-  if (onClose) els.modalContainer._onClose = onClose;
-}
-
-function closeModal() {
-  els.modalContainer.innerHTML = "";
-  if (els.modalContainer._onClose) {
-    els.modalContainer._onClose();
-    delete els.modalContainer._onClose;
-  }
-}
+// Modal helpers (showModal/closeModal) live in ui.js.
 
 function showCreateProjectDialog(preset = {}) {
   const presetName = preset.name || "";
@@ -571,6 +556,12 @@ document.addEventListener("keydown", (event) => {
       case "6":
         event.preventDefault();
         setWorkspaceTab("raw");
+        return;
+      case "7":
+        if (els.tabLab && !els.tabLab.hidden) {
+          event.preventDefault();
+          setWorkspaceTab("lab");
+        }
         return;
       case "f":
         if (state.uiPrefs.workspaceTab === "graph") {

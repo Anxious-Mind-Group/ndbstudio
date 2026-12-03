@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NDBStudio Web</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="stylesheet" href="/assets/styles.css?v=1776463844" />
+  <link rel="stylesheet" href="/assets/styles.css?v=1796342400" />
   <!-- CodeMirror 6 from CDN -->
   <link rel="stylesheet" href="https://esm.sh/@codemirror/view@6/dist/index.css" />
   <script>
@@ -221,6 +221,8 @@
                 <kbd>⌘5</kbd></button>
               <button id="tabRaw" class="ghost-button" type="button" role="tab" aria-selected="false" aria-controls="viewRaw">Raw JSON
                 <kbd>⌘6</kbd></button>
+              <button id="tabLab" class="ghost-button" type="button" role="tab" aria-selected="false" aria-controls="viewLab" hidden>Lab
+                <kbd>⌘7</kbd></button>
             </div>
           </div>
 
@@ -515,6 +517,100 @@
               placeholder="Add project-level notes, hypotheses or interpretation here..."></textarea>
             <div id="findingsPane" class="findings-pane"></div>
           </section>
+
+          <section id="viewLab" class="workspace-view" role="tabpanel">
+            <div class="view-toolbar">
+              <div>
+                <p class="panel-kicker">GraphRAG</p>
+                <h3>Lab</h3>
+              </div>
+              <div class="controls">
+                <span id="labRemoteBadge" class="badge">local only</span>
+                <span id="labMeta" class="badge">not loaded</span>
+              </div>
+            </div>
+            <div class="lab-grid">
+              <div class="lab-setup">
+                <section class="lab-card">
+                  <h4>Models</h4>
+                  <label class="field-label">Chat</label>
+                  <div class="lab-row">
+                    <select id="labChatProvider"></select>
+                    <select id="labChatModel"></select>
+                  </div>
+                  <label class="field-label">Embeddings <span class="lab-hint">(question and node vectors)</span></label>
+                  <div class="lab-row">
+                    <select id="labEmbedProvider"></select>
+                    <select id="labEmbedModel"></select>
+                  </div>
+                  <label class="field-label">Vector tag in the database <span class="lab-hint">(defaults to the embeddings model)</span></label>
+                  <input id="labDbModel" type="text" placeholder="same as embeddings model" />
+                  <button id="labRefreshModels" class="ghost-button compact-button" type="button">Refresh models</button>
+                </section>
+                <section class="lab-card">
+                  <h4>Retrieval</h4>
+                  <div class="lab-params">
+                    <label>seeds k <input id="labK" type="number" min="1" max="50" value="8" /></label>
+                    <label>depth <input id="labDepth" type="number" min="0" max="3" value="1" /></label>
+                    <label>max nodes <input id="labMaxNodes" type="number" min="1" max="300" value="40" /></label>
+                    <label>max tokens <input id="labMaxTokens" type="number" min="64" max="8192" value="1024" /></label>
+                    <label>temperature <input id="labTemperature" type="number" min="0" max="2" step="0.1" value="0" /></label>
+                    <label>label <select id="labLabel"><option value="">any</option></select></label>
+                  </div>
+                </section>
+                <section class="lab-card">
+                  <h4>Prepare data</h4>
+                  <p class="lab-hint">These actions write to the database (vectors, indexes, community and report nodes).</p>
+                  <label class="field-label">Embed nodes</label>
+                  <div class="lab-row">
+                    <select id="labIngestLabel"></select>
+                    <input id="labIngestProps" type="text" placeholder="properties (all text if empty)" />
+                    <button id="labIngestButton" class="ghost-button compact-button" type="button">Embed</button>
+                  </div>
+                  <label class="field-label">Full-text index</label>
+                  <div class="lab-row">
+                    <select id="labFtLabel"></select>
+                    <input id="labFtProp" type="text" placeholder="property" />
+                    <button id="labFtButton" class="ghost-button compact-button" type="button">Create</button>
+                  </div>
+                  <label class="field-label">Communities (global search)</label>
+                  <div class="lab-row">
+                    <label class="lab-inline">max size <input id="labCommSize" type="number" min="2" max="200" value="10" /></label>
+                    <button id="labCommBuild" class="ghost-button compact-button" type="button">Build</button>
+                    <label class="lab-inline">reports <input id="labReportLimit" type="number" min="1" max="100" value="10" /></label>
+                    <button id="labCommReports" class="ghost-button compact-button" type="button">Write reports</button>
+                  </div>
+                  <p id="labCommStatus" class="lab-hint"></p>
+                </section>
+                <section class="lab-card">
+                  <h4>MCP</h4>
+                  <label class="field-label">External servers for the agentic mode</label>
+                  <div id="labMcpServers" class="lab-mcp-list"></div>
+                  <div class="lab-row">
+                    <button id="labMcpReload" class="ghost-button compact-button" type="button">Reload lab.json</button>
+                  </div>
+                  <label class="field-label">This database as an MCP server</label>
+                  <pre id="labMcpEndpoint" class="lab-pre"></pre>
+                  <button id="labMcpCopy" class="ghost-button compact-button" type="button">Copy Claude Code command</button>
+                </section>
+              </div>
+              <div class="lab-ask">
+                <section class="lab-card">
+                  <textarea id="labQuestion" rows="3" placeholder="Ask a question about this graph…"></textarea>
+                  <div id="labModes" class="lab-modes"></div>
+                  <div class="lab-row">
+                    <button id="labRunButton" class="primary-button" type="button">Run</button>
+                    <span id="labRunStatus" class="lab-hint"></span>
+                  </div>
+                </section>
+                <div id="labResults" class="lab-results"></div>
+                <section class="lab-card">
+                  <h4>History</h4>
+                  <div id="labHistory" class="lab-history"></div>
+                </section>
+              </div>
+            </div>
+          </section>
         </section>
       </section>
 
@@ -566,11 +662,12 @@
   <div id="graphContextMenu" class="graph-context-menu" style="display:none"></div>
   <div id="modalContainer"></div>
 
-  <script defer src="/assets/main.js?v=1776463844"></script>
-  <script defer src="/assets/api.js?v=1776463844"></script>
+  <script defer src="/assets/main.js?v=1796342400"></script>
+  <script defer src="/assets/api.js?v=1796342400"></script>
   <script defer src="/assets/editor.js?v=1796256000"></script>
   <script defer src="/assets/graph.js?v=1776463844"></script>
-  <script defer src="/assets/ui.js?v=1776463844"></script>
+  <script defer src="/assets/ui.js?v=1796342400"></script>
+  <script defer src="/assets/lab.js?v=1796342400"></script>
 </body>
 
 </html>

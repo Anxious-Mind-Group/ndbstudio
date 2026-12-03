@@ -126,6 +126,56 @@ impl WorkbenchState {
         Ok(())
     }
 
+    /// A handle to the open graph (cheap: the engine's state is shared).
+    /// Callers must not keep it across requests, or the database stays open.
+    #[cfg(feature = "lab")]
+    pub fn graph_handle(&self) -> Option<Graph> {
+        self.graph.clone()
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn current_db_path(&self) -> &str {
+        &self.db_path
+    }
+
+    /// Records a lab action (a GraphRAG run, an embedding ingest, community
+    /// indexing) in the session timeline. Writes refresh the schema as
+    /// `run_query` does.
+    #[cfg(feature = "lab")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_lab_event(
+        &mut self,
+        label: &str,
+        summary: &str,
+        change_kind: ChangeKind,
+        touched_labels: Vec<String>,
+        touched_edge_types: Vec<String>,
+        rows: usize,
+        duration_ms: f64,
+    ) {
+        if !self.is_project_open() {
+            return;
+        }
+        if change_kind != ChangeKind::Read
+            && let Some(graph) = &self.graph
+        {
+            let _ = graph.rebuild_schema().await;
+        }
+        self.session.record_success(
+            RunMode::Run,
+            None,
+            change_kind,
+            touched_labels,
+            touched_edge_types,
+            Vec::new(),
+            label,
+            summary,
+            rows,
+            duration_ms,
+        );
+        let _ = self.persist_session();
+    }
+
     fn require_graph(&self) -> Result<&Graph> {
         self.graph
             .as_ref()
@@ -551,7 +601,14 @@ impl WorkbenchState {
             })?;
             (entry.query.clone(), run_mode.unwrap_or(entry.run_mode))
         };
-        self.run_query(QueryRunRequest { query, run_mode: mode }).await
+        if query.starts_with("lab: ") {
+            anyhow::bail!("lab entries are not NQL; rerun them from the Lab tab");
+        }
+        self.run_query(QueryRunRequest {
+            query,
+            run_mode: mode,
+        })
+        .await
     }
 
     pub async fn run_query(&mut self, request: QueryRunRequest) -> Result<QueryRunResponse> {
@@ -1068,7 +1125,7 @@ fn sanitize_db_name(name: &str) -> String {
 }
 
 #[cfg(feature = "web")]
-fn session_file_key(db_path: &str) -> String {
+pub(crate) fn session_file_key(db_path: &str) -> String {
     let safe_name = database_name(db_path)
         .chars()
         .map(|ch| match ch {

@@ -77,17 +77,35 @@ function renderHistoryDropdown(filter = "") {
   });
 }
 
-// T3-3: Modal for creating nodes/edges
-function showModal(html) {
-  els.modalContainer.innerHTML = `<div class="modal-backdrop"><div class="modal-panel">${html}</div></div>`;
+// Modal dialogs, shared by every script. `onClose` runs once when the dialog
+// closes (cancel button, Escape, backdrop click or closeModal()).
+function showModal(html, onClose) {
+  closeModal();
+  els.modalContainer.innerHTML = `<div class="modal-backdrop"><div class="modal-panel" role="dialog" aria-modal="true">${html}</div></div>`;
   els.modalContainer.querySelector(".modal-backdrop").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeModal();
   });
+  els.modalContainer.querySelectorAll("[data-action='cancel']").forEach((button) => {
+    button.addEventListener("click", () => closeModal());
+  });
+  if (onClose) els.modalContainer._onClose = onClose;
+  const focusTarget = els.modalContainer.querySelector("[autofocus], input, textarea, select, button");
+  focusTarget?.focus();
 }
 
 function closeModal() {
+  const onClose = els.modalContainer._onClose;
+  delete els.modalContainer._onClose;
   els.modalContainer.innerHTML = "";
+  if (onClose) onClose();
 }
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && els.modalContainer?.firstChild) {
+    e.preventDefault();
+    closeModal();
+  }
+});
 
 function showAddNodeModal() {
   const schema = state.workspace.schema;
@@ -329,6 +347,8 @@ function activeFindingContext() {
 }
 
 function currentGraphHint() {
+  // A lab run asked to show its context in the graph.
+  if (state.labGraphHint) return state.labGraphHint;
   const result = activeResult();
   if (!result?.graph_hint) return null;
 
@@ -596,7 +616,9 @@ function syncSelectedTimelineIndex() {
 }
 
 function renderWorkspaceTabs() {
-  const active = state.uiPrefs.workspaceTab;
+  // A saved "lab" tab on a build without the lab (tab hidden) falls back.
+  const labHidden = !els.tabLab || els.tabLab.hidden;
+  const active = state.uiPrefs.workspaceTab === "lab" && labHidden ? "results" : state.uiPrefs.workspaceTab;
   const tabs = [
     [els.tabResults, els.viewResults, "results"],
     [els.tabRaw, els.viewRaw, "raw"],
@@ -605,6 +627,7 @@ function renderWorkspaceTabs() {
     [els.tabDetail, els.viewDetail, "detail"],
     [els.tabFindings, els.viewFindings, "findings"],
   ];
+  if (els.tabLab && els.viewLab) tabs.push([els.tabLab, els.viewLab, "lab"]);
 
   tabs.forEach(([button, view, id]) => {
     const isActive = active === id;
