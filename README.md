@@ -359,7 +359,11 @@ A: NDStudio is terminal-based, keyboard-first, and designed for NopalDB's unique
 
 ## License 📄
 
-AGPL-3.0 - See [LICENSE](../../LICENSE)
+[MPL-2.0](LICENSE), the same license as the `nopaldb` library. Copyright © 2026 Sergio Haro.
+
+Code up to and including version 0.5.1 was distributed under AGPL-3.0-only, and those versions keep that license.
+
+NopalDB™ and the NopalDB logo are trademarks and are not licensed under MPL-2.0. See [TRADEMARKS.md](TRADEMARKS.md).
 
 ## Acknowledgments 🙏
 
