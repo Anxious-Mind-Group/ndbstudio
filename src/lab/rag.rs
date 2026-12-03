@@ -40,6 +40,12 @@ pub enum RagMode {
 }
 
 impl RagMode {
+    /// Modes that retrieve before calling the model (all but global and
+    /// agentic, which need the model to retrieve at all).
+    pub fn is_local(self) -> bool {
+        !matches!(self, RagMode::Global | RagMode::Agentic)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             RagMode::Vector => "vector",
@@ -68,6 +74,10 @@ pub struct RagParams {
     pub max_reports: usize,
     /// External MCP tools offered to the agentic mode (`server/tool` names).
     pub mcp_servers: Vec<String>,
+    /// Stop after building the context: no model call. Only the local modes
+    /// (vector, text, hybrid…) can do this; evaluations use it to measure
+    /// retrieval without spending tokens.
+    pub retrieval_only: bool,
 }
 
 impl Default for RagParams {
@@ -84,6 +94,7 @@ impl Default for RagParams {
             report_level: None,
             max_reports: 40,
             mcp_servers: Vec::new(),
+            retrieval_only: false,
         }
     }
 }
@@ -338,6 +349,10 @@ async fn run_local(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
             }
         ),
     });
+
+    if params.retrieval_only {
+        return Ok(());
+    }
 
     let t = Instant::now();
     let response = inputs

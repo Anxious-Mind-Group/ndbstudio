@@ -725,6 +725,25 @@ els.sidebarToggle.addEventListener("click", () => {
   renderSidebar();
 });
 
+els.graphBackToLab?.addEventListener("click", () => backToLab());
+
+// Arrow keys, Home and End move between the workspace tabs (automatic
+// activation, as in the WAI-ARIA tabs pattern).
+document.querySelector(".tab-strip[role=tablist]")?.addEventListener("keydown", (event) => {
+  const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+  if (!keys.includes(event.key)) return;
+  const tabs = [...event.currentTarget.querySelectorAll("[role=tab]")].filter((t) => !t.hidden);
+  const current = tabs.indexOf(document.activeElement);
+  if (current < 0) return;
+  event.preventDefault();
+  const next =
+    event.key === "Home" ? 0
+    : event.key === "End" ? tabs.length - 1
+    : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+  tabs[next].click();
+  tabs[next].focus();
+});
+
 els.graphShowLabNodes?.addEventListener("change", (event) => {
   state.uiPrefs.graphShowLabNodes = event.target.checked;
   renderGraphPane();

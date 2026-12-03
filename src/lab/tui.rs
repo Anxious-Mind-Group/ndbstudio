@@ -26,6 +26,7 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 
 use super::communities::{self, BuildOptions, ReportStatusSummary};
+use super::evals::EvalSet;
 use super::ingest::EmbedRequest;
 use super::mcp_client::McpServerStatus;
 use super::mcp_server;
@@ -132,6 +133,19 @@ enum Job {
     McpReload,
     McpConnect(String),
     McpDisconnect(String),
+    /// Runs an evaluation set (by name or id) in the given modes.
+    Eval {
+        set: String,
+        modes: Vec<RagMode>,
+        settings: RunSettings,
+        params: RagParams,
+    },
+    EvalList,
+    EvalShow(String),
+    EvalAdd {
+        set: String,
+        run: Box<RagRun>,
+    },
 }
 
 impl Job {
@@ -139,7 +153,12 @@ impl Job {
     fn is_blocking(&self) -> bool {
         !matches!(
             self,
-            Job::Models(_) | Job::Status(_) | Job::McpList | Job::McpReload
+            Job::Models(_)
+                | Job::Status(_)
+                | Job::McpList
+                | Job::McpReload
+                | Job::EvalList
+                | Job::EvalShow(_)
         )
     }
 
@@ -156,6 +175,10 @@ impl Job {
             Job::McpReload => "reloading MCP servers".into(),
             Job::McpConnect(name) => format!("connecting {name}"),
             Job::McpDisconnect(name) => format!("disconnecting {name}"),
+            Job::Eval { set, .. } => format!("evaluating {set}"),
+            Job::EvalList => "listing evaluation sets".into(),
+            Job::EvalShow(set) => format!("reading {set}"),
+            Job::EvalAdd { set, .. } => format!("adding to {set}"),
         }
     }
 }
@@ -179,6 +202,7 @@ enum JobMsg {
     Models(String, Result<Vec<(String, bool)>, String>),
     Status(DataStatus),
     Mcp(Vec<McpServerStatus>),
+    EvalShow(Box<EvalSet>),
     Done { blocking: bool },
 }
 
@@ -357,6 +381,78 @@ async fn run_job(
                 service.hub.disconnect(&name).await?;
                 send(JobMsg::Mcp(service.hub.statuses().await));
             }
+            Job::Eval {
+                set,
+                modes,
+                settings,
+                params,
+            } => {
+                let set = find_eval(&service, &db_path, &set)?;
+                let modes = LabService::eval_modes(&modes, &params)?;
+                let total = set.questions.len();
+                let mut cells = Vec::new();
+                for index in 0..total {
+                    send(JobMsg::Progress(format!(
+                        "{} question {}/{total}",
+                        set.name,
+                        index + 1
+                    )));
+                    cells.extend(
+                        service
+                            .eval_question(
+                                graph.clone(),
+                                &db_path,
+                                &set.id,
+                                index,
+                                &modes,
+                                &settings,
+                                &params,
+                                allow_remote,
+                            )
+                            .await?,
+                    );
+                }
+                let (saved, event) =
+                    service.save_eval_report(&db_path, &set.id, modes, &settings, &params, cells)?;
+                send(JobMsg::Event(event));
+                send(JobMsg::EvalShow(Box::new(saved)));
+            }
+            Job::EvalList => {
+                let sets = service.eval_sets(&db_path)?;
+                send(JobMsg::Info(if sets.is_empty() {
+                    "no evaluation sets; `eval add <name>` adds the picked run, or create one in the web lab".into()
+                } else {
+                    format!(
+                        "evaluation sets: {}",
+                        sets.iter()
+                            .map(|s| format!(
+                                "{} ({}, {})",
+                                s.name,
+                                plural(s.questions.len(), "question"),
+                                plural(s.reports.len(), "report")
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    )
+                }));
+            }
+            Job::EvalShow(set) => {
+                let set = find_eval(&service, &db_path, &set)?;
+                send(JobMsg::EvalShow(Box::new(set)));
+            }
+            Job::EvalAdd { set, run } => {
+                let saved = service.add_run_to_eval(&graph, &db_path, &set, &run).await?;
+                send(JobMsg::Info(format!(
+                    "added to {} ({}, anchors: {})",
+                    saved.name,
+                    plural(saved.questions.len(), "question"),
+                    saved
+                        .questions
+                        .last()
+                        .map(|q| q.anchors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default()
+                )));
+            }
         }
         Ok(())
     }
@@ -372,6 +468,16 @@ async fn run_job(
         ));
     }
     send(JobMsg::Done { blocking });
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn find_eval(service: &LabService, db_path: &str, name: &str) -> Result<EvalSet, LabError> {
+    service.evals.find(db_path, name)?.ok_or_else(|| {
+        LabError::BadRequest(format!("no evaluation set called {name}; try `eval list`"))
+    })
 }
 
 // ── Screen state ──────────────────────────────────────────────────────────
@@ -466,6 +572,8 @@ pub struct LabScreen {
     models: HashMap<String, Vec<(String, bool)>>,
     picker: Option<Picker>,
     show_help: bool,
+    /// An evaluation set whose newest report is shown over the screen.
+    eval_view: Option<EvalSet>,
 
     focus: Focus,
     question: String,
@@ -531,6 +639,7 @@ impl LabScreen {
             models: HashMap::new(),
             picker: None,
             show_help: false,
+            eval_view: None,
             focus: Focus::Question,
             question: String::new(),
             command_line: false,
@@ -569,6 +678,11 @@ impl LabScreen {
             self.busy.is_some(),
             self.showing_history,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_view_name(&self) -> Option<&str> {
+        self.eval_view.as_ref().map(|s| s.name.as_str())
     }
 
     pub fn is_open(&self) -> bool {
@@ -719,6 +833,18 @@ impl LabScreen {
                     self.apply_vector_defaults();
                 }
                 JobMsg::Mcp(statuses) => self.mcp = statuses,
+                JobMsg::EvalShow(set) => {
+                    if set.reports.is_empty() {
+                        self.say(format!(
+                            "{}: {}, no report yet; `eval run {}`",
+                            set.name,
+                            plural(set.questions.len(), "question"),
+                            set.name
+                        ));
+                    } else {
+                        self.eval_view = Some(*set);
+                    }
+                }
                 JobMsg::Done { blocking } => {
                     if blocking && let Some(busy) = self.busy.take() {
                         self.progress = None;
@@ -1050,6 +1176,12 @@ impl LabScreen {
     // ── Keys ──────────────────────────────────────────────────────────────
 
     pub fn handle_key(&mut self, key: KeyEvent) -> LabOutcome {
+        if self.eval_view.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                self.eval_view = None;
+            }
+            return LabOutcome::Stay;
+        }
         if self.show_help {
             if matches!(
                 key.code,
@@ -1341,6 +1473,7 @@ impl LabScreen {
                 )
             }
             "set" => self.command_set(&words),
+            "eval" => self.command_eval(rest),
             "prep" => self.command_prep(&words),
             "mcp" => self.command_mcp(&words),
             "consent" => match words.first().copied() {
@@ -1355,7 +1488,7 @@ impl LabScreen {
             },
             other => {
                 return self.reply_error(format!(
-                    "unknown lab command `{other}`; try: ask, model, modes, set, prep, mcp, history, status, consent, help"
+                    "unknown lab command `{other}`; try: ask, model, modes, set, prep, eval, mcp, history, status, consent, help"
                 ));
             }
         };
@@ -1369,6 +1502,66 @@ impl LabScreen {
         let message = message.into();
         self.fail(message.clone());
         message
+    }
+
+    /// `eval [list]`, `eval run <set> [full]`, `eval show <set>`,
+    /// `eval add <set>` (the picked run, cited nodes as anchors).
+    fn command_eval(&mut self, rest: &str) -> String {
+        let (sub, name) = rest
+            .split_once(' ')
+            .map(|(s, n)| (s, n.trim()))
+            .unwrap_or((rest, ""));
+        match sub {
+            "" | "list" => {
+                self.dispatch(Job::EvalList);
+                String::new()
+            }
+            "run" => {
+                let (name, full) = match name.strip_suffix(" full") {
+                    Some(n) => (n.trim(), true),
+                    None => (name, false),
+                };
+                if name.is_empty() {
+                    return self.reply_error("usage: eval run <set> [full]");
+                }
+                let mut params = self.prefs.params.clone();
+                params.retrieval_only = !full;
+                self.dispatch(Job::Eval {
+                    set: name.to_string(),
+                    modes: self.prefs.modes.clone(),
+                    settings: self.prefs.settings(),
+                    params,
+                });
+                if self.error {
+                    return self.message.clone();
+                }
+                format!(
+                    "evaluating {name} ({})",
+                    if full {
+                        "with the chat model"
+                    } else {
+                        "retrieval only, no model calls; add `full` to score answers"
+                    }
+                )
+            }
+            "show" if !name.is_empty() => {
+                self.dispatch(Job::EvalShow(name.to_string()));
+                String::new()
+            }
+            "add" if !name.is_empty() => {
+                let Some(run) = self.selected_run().cloned() else {
+                    return self.reply_error("pick a run first (Runs pane)");
+                };
+                self.dispatch(Job::EvalAdd {
+                    set: name.to_string(),
+                    run: Box::new(run),
+                });
+                String::new()
+            }
+            _ => self.reply_error(
+                "usage: eval [list] | eval run <set> [full] | eval show <set> | eval add <set>",
+            ),
+        }
     }
 
     fn command_model(&mut self, words: &[&str]) -> String {
@@ -1706,6 +1899,9 @@ impl LabScreen {
         }
         if self.pending_consent.is_some() {
             draw_consent(f, area);
+        }
+        if let Some(set) = &self.eval_view {
+            draw_eval(f, area, set);
         }
         if self.show_help {
             draw_help(f, area);
@@ -2589,8 +2785,141 @@ pub const HELP_LINES: &[&str] = &[
     "  mcp | mcp reload | mcp connect|disconnect|use <name>",
     "  mcp serve [127.0.0.1:3738] | mcp stop   serve this database over MCP (read-only, token);",
     "                                    `mcp serve` again shows the URL and the Claude Code command",
+    "  eval [list] · eval run <set> [full] · eval show <set>   evaluation sets: anchor recall per mode",
+    "  eval add <set>                    add the picked run (cited nodes become anchors)",
     "  history · status · consent [off] · help",
 ];
+
+fn percent(value: Option<f64>) -> String {
+    value
+        .map(|v| format!("{:>3.0}%", v * 100.0))
+        .unwrap_or_else(|| "  — ".into())
+}
+
+fn score_color(value: Option<f64>) -> Color {
+    match value {
+        Some(v) if v >= 0.8 => SUCCESS,
+        Some(v) if v >= 0.5 => Color::Yellow,
+        Some(_) => ERROR,
+        None => MUTED,
+    }
+}
+
+/// The newest report of a set: questions × modes, anchor recall in the
+/// context (seeds after the slash), means at the bottom.
+fn draw_eval(f: &mut Frame, area: Rect, set: &EvalSet) {
+    let Some(report) = set.reports.last() else {
+        return;
+    };
+    let rect = centered(90, 80, area);
+    f.render_widget(Clear, rect);
+    let qwidth = (rect.width as usize)
+        .saturating_sub(4 + report.modes.len() * 13)
+        .clamp(12, 48);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "{} · {} · {}{}",
+                set.name,
+                report.created_at.get(..16).unwrap_or(&report.created_at),
+                report.chat_model,
+                if report.retrieval_only {
+                    " · retrieval only"
+                } else {
+                    ""
+                }
+            ),
+            Style::default().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "context recall / seed recall of the anchors",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(""),
+    ];
+    let mut header = vec![Span::styled(
+        format!("{:<qwidth$}", "question"),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )];
+    for mode in &report.modes {
+        header.push(Span::styled(
+            format!(" {:>12}", mode.label()),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::from(header));
+    for (index, question) in set.questions.iter().enumerate() {
+        let text: String = question
+            .question
+            .chars()
+            .take(qwidth.saturating_sub(1))
+            .collect();
+        let mut spans = vec![Span::raw(format!("{text:<qwidth$}"))];
+        for mode in &report.modes {
+            let cell = report
+                .cells
+                .iter()
+                .find(|c| c.question == index && c.mode == *mode);
+            spans.push(match cell {
+                Some(c) if c.error.is_some() => {
+                    Span::styled(format!(" {:>12}", "error"), Style::default().fg(ERROR))
+                }
+                Some(c) => Span::styled(
+                    format!(
+                        " {:>7}/{}",
+                        percent(c.context_recall),
+                        percent(c.seed_recall)
+                    ),
+                    Style::default().fg(score_color(c.context_recall)),
+                ),
+                None => Span::styled(format!(" {:>12}", "—"), Style::default().fg(MUTED)),
+            });
+        }
+        lines.push(Line::from(spans));
+    }
+    let mut footer = vec![Span::styled(
+        format!("{:<qwidth$}", "mean"),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    for summary in super::evals::summarize(report) {
+        footer.push(Span::styled(
+            format!(
+                " {:>7}/{}",
+                percent(summary.context_recall),
+                percent(summary.seed_recall)
+            ),
+            Style::default()
+                .fg(score_color(summary.context_recall))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::from(footer));
+    if !report.retrieval_only {
+        lines.push(Line::from(""));
+        for summary in super::evals::summarize(report) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{:<12} cited {} · expected words {} · {:.1}s per run · {} tokens",
+                    summary.mode.label(),
+                    percent(summary.cited_recall),
+                    percent(summary.keyword_recall),
+                    summary.mean_ms / 1000.0,
+                    summary.tokens
+                ),
+                Style::default().fg(FG),
+            )));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" Evaluation · Esc closes ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT)),
+        ),
+        rect,
+    );
+}
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rect = centered(80, 80, area);

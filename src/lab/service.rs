@@ -4,6 +4,7 @@
 //! its own session timeline; everything else (providers, remote checks, run
 //! storage, the engine calls) lives here so both behave the same.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use anyhow::anyhow;
 use nopaldb::Graph;
 
 use super::communities::{self, BuildOptions, BuildOutcome, ReportsOutcome};
+use super::evals::{self, EvalCell, EvalQuestion, EvalReport, EvalSet, EvalStore};
 use super::ingest::{self, EmbedOutcome, EmbedRequest};
 use super::mcp_client::{self, McpHub};
 use super::providers::{ProviderClient, ProviderConfig, looks_like_embedder};
@@ -89,6 +91,25 @@ pub struct LabService {
     pub providers: Arc<Vec<ProviderConfig>>,
     pub hub: Arc<McpHub>,
     pub runs: Arc<RunStore>,
+    pub evals: Arc<EvalStore>,
+}
+
+/// An evaluation set as the user writes it: anchors by node name (or id).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EvalSetInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub questions: Vec<EvalQuestionInput>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EvalQuestionInput {
+    pub question: String,
+    #[serde(default)]
+    pub anchors: Vec<String>,
+    #[serde(default)]
+    pub expected: Vec<String>,
 }
 
 impl LabService {
@@ -106,6 +127,7 @@ impl LabService {
             providers: Arc::new(ProviderConfig::from_env()),
             hub,
             runs: Arc::new(RunStore::new(RunStore::default_dir()?)),
+            evals: Arc::new(EvalStore::new(EvalStore::default_dir()?)),
         };
         Ok((service, warnings))
     }
@@ -240,7 +262,9 @@ impl LabService {
     ) -> LabResult<(ProviderClient, Option<QueryEmbedder>, bool)> {
         let chat = self.provider(&settings.chat_provider)?;
         let embedder = self.embedder(settings)?;
-        let mut remote = chat.config().is_remote_model(&settings.chat_model);
+        // A retrieval-only run never calls the chat model.
+        let uses_chat = !(params.retrieval_only && mode.is_local());
+        let mut remote = uses_chat && chat.config().is_remote_model(&settings.chat_model);
         if let Some(embedder) = &embedder {
             remote |= embedder
                 .client
@@ -310,6 +334,231 @@ impl LabService {
             ms: run.total_ms,
         };
         Ok((run, event))
+    }
+
+    // ── Evaluation sets ──────────────────────────────────────────────────
+
+    pub fn eval_sets(&self, db_path: &str) -> LabResult<Vec<EvalSet>> {
+        Ok(self.evals.list(db_path)?)
+    }
+
+    /// Saves a set after turning anchor names into node ids. Nothing is saved
+    /// while a name matches no node.
+    pub async fn save_eval(
+        &self,
+        graph: &Graph,
+        db_path: &str,
+        input: EvalSetInput,
+    ) -> LabResult<EvalSet> {
+        let mut questions = Vec::new();
+        let mut unresolved = Vec::new();
+        for q in input.questions {
+            let (anchors, missing) = evals::resolve_anchors(graph, &q.anchors).await?;
+            unresolved.extend(missing.into_iter().map(|name| format!("\"{name}\"")));
+            questions.push(EvalQuestion {
+                question: q.question.trim().to_string(),
+                anchors,
+                expected: q
+                    .expected
+                    .into_iter()
+                    .map(|w| w.trim().to_string())
+                    .filter(|w| !w.is_empty())
+                    .collect(),
+            });
+        }
+        if !unresolved.is_empty() {
+            unresolved.dedup();
+            return Err(LabError::BadRequest(format!(
+                "no node is called {}; use a node's name or id",
+                unresolved.join(", ")
+            )));
+        }
+        let existing = match input.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => Some(
+                self.evals
+                    .get(db_path, id)?
+                    .ok_or_else(|| LabError::BadRequest(format!("no evaluation set {id}")))?,
+            ),
+            None => None,
+        };
+        let set = EvalSet {
+            id: existing.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
+            name: input.name,
+            db_path: db_path.to_string(),
+            created_at: existing
+                .as_ref()
+                .map(|s| s.created_at.clone())
+                .unwrap_or_default(),
+            updated_at: String::new(),
+            questions,
+            reports: Vec::new(),
+        };
+        self.evals
+            .save(set)
+            .map_err(|e| LabError::BadRequest(format!("{e:#}")))
+    }
+
+    pub fn delete_eval(&self, db_path: &str, id: &str) -> LabResult<()> {
+        if self.evals.delete(db_path, id)? {
+            Ok(())
+        } else {
+            Err(LabError::BadRequest(format!("no evaluation set {id}")))
+        }
+    }
+
+    /// The modes an evaluation runs: with `retrieval_only`, global and
+    /// agentic are left out (they need the model to retrieve anything).
+    pub fn eval_modes(modes: &[RagMode], params: &RagParams) -> LabResult<Vec<RagMode>> {
+        let modes: Vec<RagMode> = modes
+            .iter()
+            .copied()
+            .filter(|m| !params.retrieval_only || m.is_local())
+            .collect();
+        if modes.is_empty() {
+            return Err(LabError::BadRequest(if params.retrieval_only {
+                "retrieval only needs at least one local mode (vector, text or hybrid)".into()
+            } else {
+                "pick at least one mode".into()
+            }));
+        }
+        Ok(modes)
+    }
+
+    /// Runs one question of a set in every mode and scores the runs. Runs
+    /// made for an evaluation are not stored in the run history.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn eval_question(
+        &self,
+        graph: Graph,
+        db_path: &str,
+        set_id: &str,
+        index: usize,
+        modes: &[RagMode],
+        settings: &RunSettings,
+        params: &RagParams,
+        allow_remote: bool,
+    ) -> LabResult<Vec<EvalCell>> {
+        let set = self
+            .evals
+            .get(db_path, set_id)?
+            .ok_or_else(|| LabError::BadRequest(format!("no evaluation set {set_id}")))?;
+        let question = set.questions.get(index).ok_or_else(|| {
+            LabError::BadRequest(format!("the set has no question {}", index + 1))
+        })?;
+        let modes = Self::eval_modes(modes, params)?;
+        // Consent once, for every mode, before anything is sent.
+        let mut prepared = Vec::new();
+        for &mode in &modes {
+            prepared.push((
+                mode,
+                self.prepare(settings, params, mode, allow_remote).await?,
+            ));
+        }
+        let mut cells = Vec::new();
+        for (mode, (chat, embedder, remote)) in prepared {
+            let run = rag::run(RunInputs {
+                graph: graph.clone(),
+                db_path: db_path.to_string(),
+                question: question.question.clone(),
+                mode,
+                settings: settings.clone(),
+                params: params.clone(),
+                chat,
+                embedder,
+                remote,
+                mcp: Some(&self.hub),
+            })
+            .await;
+            cells.push(evals::score(index, question, &run));
+        }
+        Ok(cells)
+    }
+
+    /// Stores a finished (or cancelled part of a) report on its set.
+    pub fn save_eval_report(
+        &self,
+        db_path: &str,
+        set_id: &str,
+        modes: Vec<RagMode>,
+        settings: &RunSettings,
+        params: &RagParams,
+        cells: Vec<EvalCell>,
+    ) -> LabResult<(EvalSet, LabEvent)> {
+        let report = EvalReport {
+            id: rag::new_run_id(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            modes,
+            chat_model: settings.chat_model.clone(),
+            embed_model: settings.embed_model.clone(),
+            retrieval_only: params.retrieval_only,
+            params: params.clone(),
+            cells,
+        };
+        let summary = evals::summarize(&report)
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} context {}",
+                    m.mode.label(),
+                    m.context_recall
+                        .map(|r| format!("{:.0}%", r * 100.0))
+                        .unwrap_or_else(|| "—".into())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let questions: HashSet<usize> = report.cells.iter().map(|c| c.question).collect();
+        let ms = report.cells.iter().map(|c| c.ms).sum();
+        let set = self.evals.add_report(db_path, set_id, report)?;
+        let event = LabEvent {
+            label: format!("lab: eval {}", set.name),
+            summary: format!("{} questions · {summary}", questions.len()),
+            change: ChangeKind::Read,
+            labels: Vec::new(),
+            edge_types: Vec::new(),
+            rows: questions.len(),
+            ms,
+        };
+        Ok((set, event))
+    }
+
+    /// Adds a run's question to a set (created when missing), with the nodes
+    /// the answer cited as anchors, or the top seeds when it cited none.
+    pub async fn add_run_to_eval(
+        &self,
+        graph: &Graph,
+        db_path: &str,
+        set_name: &str,
+        run: &RagRun,
+    ) -> LabResult<EvalSet> {
+        let mut ids: Vec<String> = run.cited_ids.clone();
+        if ids.is_empty() {
+            ids = run.seeds.iter().take(3).map(|s| s.id.clone()).collect();
+        }
+        let (anchors, _) = evals::resolve_anchors(graph, &ids).await?;
+        let question = EvalQuestion {
+            question: run.question.clone(),
+            anchors,
+            expected: Vec::new(),
+        };
+        let set = match self.evals.find(db_path, set_name)? {
+            Some(mut set) => {
+                set.questions.push(question);
+                set
+            }
+            None => EvalSet {
+                id: String::new(),
+                name: set_name.to_string(),
+                db_path: db_path.to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                questions: vec![question],
+                reports: Vec::new(),
+            },
+        };
+        self.evals
+            .save(set)
+            .map_err(|e| LabError::BadRequest(format!("{e:#}")))
     }
 
     pub async fn embed(

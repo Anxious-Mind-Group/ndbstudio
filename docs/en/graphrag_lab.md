@@ -91,6 +91,11 @@ A comparison sends one request per mode, so each card fills in as soon as its
 run is done. **Cancel** cuts the run in flight: the server drops it and it
 is not stored in the history. Runs already done are kept.
 
+Each card draws the run's context as a small graph: seeds are filled and
+cited nodes ringed. Picking a node names it, with a link to open it in the
+Graph tab, where "← Back to Lab" returns to the card. Steps are shown as a
+waterfall with the time of each one.
+
 With two or more runs, a table sums up time, model calls, tokens, seeds,
 shared seeds, context nodes and cited nodes. The cards line up their sections
 and each seed is marked "in all" (every mode picked it) or "only here" (only
@@ -104,6 +109,40 @@ The types the lab writes (`Community`, `Report`, `IN_COMMUNITY`, `PARENT_OF`,
 `SUMMARIZES`) are kept apart: the schema groups them under "GraphRAG
 artifacts", suggested queries leave them out, and the graph hides them unless
 "Show lab nodes" is ticked or they are part of a run's context.
+
+## Evaluation sets
+
+An evaluation set is a list of questions, each with the nodes a good retrieval
+should reach (anchors) and, optionally, words a good answer contains. In the
+editor, one line per question:
+
+```
+Which families married into the Medici? | anchors: Albizzi, Ridolfi | expect: Albizzi
+```
+
+Anchors are node names (as shown in the graph) or node ids; a name shared by
+several nodes counts as reached when any of them is. A set is not saved while a
+name matches no node. "Add to eval set" on a run card adds its question with
+the nodes the answer cited (or the top three seeds) as anchors.
+
+A run scores every question in the ticked modes:
+
+| Score | Meaning |
+|---|---|
+| context | share of anchors in the context sent to the model (the cell's main number) |
+| seeds | share of anchors among the seeds |
+| cited | share of anchors the answer cited |
+| words | share of expected words in the answer |
+
+"Retrieval only" (the default) stops each run after building the context: no
+model call, so it is fast and free, and global and agentic are left out
+because they need the model to retrieve. Evaluation runs are not added to the
+run history; each finished evaluation keeps a report (the newest 10 per set)
+and a timeline entry. Reports point at questions by position, so editing,
+reordering or removing a question drops them; adding questions at the end
+keeps them. "Details" under the matrix lists, per question and mode, the
+anchors and words that were missed. Sets are stored per database in
+`~/.ndstudio/lab_evals/`.
 
 ## MCP
 
@@ -158,7 +197,9 @@ reports) are recorded in the timeline and refresh the schema panel.
 
 Commands (`:` inside the lab): `ask`, `model`, `modes`, `set`,
 `prep embed|fulltext|communities|reports`, `mcp`, `mcp serve [addr]`,
-`mcp stop`, `history`, `status`, `consent`.
+`mcp stop`, `eval [list]`, `eval run <set> [full]`, `eval show <set>`,
+`eval add <set>`, `history`, `status`, `consent`. `eval run` is retrieval
+only unless `full` is given; when it ends it shows the matrix (Esc closes).
 
 `mcp serve` starts a read-only MCP server on loopback (`127.0.0.1:3738` by
 default) with a fresh token and shows the Claude Code command. Before anything

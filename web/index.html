@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NDBStudio Web</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="stylesheet" href="/assets/styles.css?v=1796515200" />
+  <link rel="stylesheet" href="/assets/styles.css?v=1796623200" />
   <!-- CodeMirror 6 from CDN -->
   <link rel="stylesheet" href="https://esm.sh/@codemirror/view@6/dist/index.css" />
   <script>
@@ -94,6 +94,7 @@
   </section>
 
   <section id="appShell" class="shell app-view" hidden>
+    <a class="skip-link" href="#workspacePanel">Skip to workspace</a>
     <header class="topbar">
       <div class="brand-block">
         <img class="brand-icon" src="/assets/icon.svg" alt="NopalDB" />
@@ -202,13 +203,13 @@
           <div id="runSummary" class="run-summary" role="status" aria-live="polite">Ready.</div>
         </section>
 
-        <section class="panel panel-workspace">
+        <section id="workspacePanel" class="panel panel-workspace" tabindex="-1" aria-label="Workspace">
           <div class="panel-header panel-header-tabs">
             <div>
               <p class="panel-kicker">Workbench</p>
               <h2>Workspace</h2>
             </div>
-            <div class="tab-strip" role="tablist">
+            <div class="tab-strip" role="tablist" aria-label="Workspace views">
                             <button id="tabResults" class="ghost-button is-active" type="button" role="tab"
                 aria-selected="true">Results <kbd>⌘1</kbd></button>
               <button id="tabGraph" class="ghost-button" type="button" role="tab" aria-selected="false">Graph
@@ -322,6 +323,7 @@
               <div class="view-header-minimal">
                 <h3>Graph</h3>
                 <span id="graphMeta" class="badge">0 nodes</span>
+                <button id="graphBackToLab" class="ghost-button compact-button" type="button" hidden>← Back to Lab</button>
               </div>
               <div id="graphLegend" class="graph-legend"></div>
               <div id="graphPane" class="graph-pane"></div>
@@ -548,6 +550,24 @@
                   </div>
                 </section>
                 <div id="labResults" class="lab-results"></div>
+                <section class="lab-card" aria-labelledby="labEvalTitle">
+                  <h4 id="labEvalTitle">Evaluation</h4>
+                  <p class="lab-hint">Saved questions with the nodes a good retrieval should reach. A run scores every question in the ticked modes.</p>
+                  <div class="lab-row">
+                    <select id="labEvalSet" aria-label="Evaluation set"></select>
+                    <button id="labEvalNew" class="ghost-button compact-button" type="button">New set</button>
+                    <button id="labEvalEdit" class="ghost-button compact-button" type="button">Edit</button>
+                    <button id="labEvalDelete" class="ghost-button compact-button" type="button">Delete</button>
+                  </div>
+                  <div class="lab-row">
+                    <label class="lab-inline"><input id="labEvalRetrieval" type="checkbox" checked /> Retrieval only (no model calls)</label>
+                    <button id="labEvalRun" class="primary-button compact-button" type="button">Run evaluation</button>
+                    <button id="labEvalCancel" class="ghost-button compact-button" type="button" hidden>Cancel</button>
+                    <select id="labEvalReport" aria-label="Stored report"></select>
+                  </div>
+                  <p id="labEvalStatus" class="lab-hint" role="status" aria-live="polite"></p>
+                  <div id="labEvalMatrix" class="lab-eval-matrix"></div>
+                </section>
                 <section class="lab-card">
                   <h4>History</h4>
                   <div id="labHistory" class="lab-history"></div>
@@ -675,12 +695,12 @@
   <div id="graphContextMenu" class="graph-context-menu" style="display:none"></div>
   <div id="modalContainer"></div>
 
-  <script defer src="/assets/main.js?v=1796515200"></script>
-  <script defer src="/assets/api.js?v=1796515200"></script>
+  <script defer src="/assets/main.js?v=1796601600"></script>
+  <script defer src="/assets/api.js?v=1796601600"></script>
   <script defer src="/assets/editor.js?v=1796515200"></script>
-  <script defer src="/assets/graph.js?v=1776463844"></script>
-  <script defer src="/assets/ui.js?v=1796518800"></script>
-  <script defer src="/assets/lab.js?v=1796515200"></script>
+  <script defer src="/assets/graph.js?v=1796601600"></script>
+  <script defer src="/assets/ui.js?v=1796608800"></script>
+  <script defer src="/assets/lab.js?v=1796623200"></script>
 </body>
 
 </html>

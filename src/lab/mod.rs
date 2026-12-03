@@ -3,6 +3,7 @@
 //! through the web workbench and the TUI (`:lab`).
 
 pub mod communities;
+pub mod evals;
 pub mod ingest;
 pub mod mcp_client;
 pub mod mcp_server;

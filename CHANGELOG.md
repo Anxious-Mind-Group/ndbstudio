@@ -63,9 +63,27 @@
   - Lab: the tab takes the whole width (editor and schema hidden, one click
     brings them back); comparisons get a summary table, aligned cards and
     seeds marked as shared by every mode or unique to one.
+  - Lab cards draw the run's context as a small graph (seeds filled, cited
+    nodes ringed; picking a node names it in place) and its steps as a
+    waterfall. "Back to Lab" in the Graph tab returns to the card you left.
+  - Workspace tabs follow the ARIA tabs pattern (one tab stop, arrow keys,
+    Home/End); a "Skip to workspace" link comes first.
+  - Parallel edges of one type between two nodes share one label ("×n").
+  - The launcher list is redrawn when you go back to it (it showed "No
+    projects yet" next to an open project); recent times read "just now" and
+    "n min ago".
+  - Creating a project at the path of the database already open registers it
+    instead of failing on the database lock.
   - The lab's own node and edge types (communities, reports) are grouped
     apart in the schema, left out of suggested queries and hidden in the graph
     unless asked for or part of a run's context.
+- Lab evaluation sets: questions with anchor nodes (by name or id) and
+  optional expected words, scored per mode by anchor recall in the seeds, the
+  context and the citations, and by expected words in the answer. "Retrieval
+  only" runs the local modes without any model call. Reports are kept per set
+  (newest 10; editing or removing a scored question drops them) and shown as a question × mode matrix with means. A run card can
+  add its question to a set ("Add to eval set"). TUI: `eval list`,
+  `eval run <set> [full]`, `eval show <set>`, `eval add <set>`.
 
 ### Removed
 - `sketch` and `commit` from editor highlighting (the engine rejects them).

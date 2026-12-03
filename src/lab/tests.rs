@@ -729,6 +729,7 @@ fn tui_service(
         providers: Arc::new(providers),
         hub: super::mcp_client::McpHub::new(runs_dir.join("lab.json")),
         runs: Arc::new(super::runs::RunStore::new(runs_dir.join("runs"))),
+        evals: Arc::new(super::evals::EvalStore::new(runs_dir.join("evals"))),
     }
 }
 
@@ -769,6 +770,171 @@ async fn stored_vector_tags_follow_what_was_embedded() {
     assert_eq!(tag.provider.as_deref(), Some("ollama"));
     assert_eq!(tag.dimension, DIM);
     assert!(tag.found > 0 && tag.found == tag.sampled, "{tag:?}");
+}
+
+#[tokio::test]
+async fn evaluation_sets_resolve_anchors_score_runs_and_keep_reports() {
+    use super::rag::RagMode;
+    use super::service::{EvalQuestionInput, EvalSetInput, LabError};
+
+    let (base, chat_calls) = mock_server().await;
+    let (_dir, graph) = florentine().await;
+    let runs = tempfile::tempdir().unwrap();
+    let service = tui_service(&base, runs.path(), false);
+
+    let input = |anchors: &[&str]| EvalSetInput {
+        id: None,
+        name: "Marriages".into(),
+        questions: vec![EvalQuestionInput {
+            question: "Medici bankers".into(),
+            anchors: anchors.iter().map(|a| a.to_string()).collect(),
+            expected: vec!["medici".into()],
+        }],
+    };
+    match service
+        .save_eval(&graph, "/db", input(&["Medici", "Nobody"]))
+        .await
+    {
+        Err(LabError::BadRequest(message)) => assert!(message.contains("Nobody"), "{message}"),
+        other => panic!("an unknown anchor must be refused, got {other:?}"),
+    }
+    let set = service
+        .save_eval(&graph, "/db", input(&["medici", "Ridolfi"]))
+        .await
+        .unwrap();
+    let anchors = &set.questions[0].anchors;
+    assert_eq!(anchors.len(), 2);
+    assert!(
+        anchors[0].ids.len() > 1,
+        "the fixture has several Medici nodes; all count"
+    );
+
+    // Retrieval only: no chat call, global is dropped, seeds and context scored.
+    let params = super::rag::RagParams {
+        retrieval_only: true,
+        k: 5,
+        ..Default::default()
+    };
+    let modes = [RagMode::Text, RagMode::HybridBfs, RagMode::Global];
+    let cells = service
+        .eval_question(
+            graph.clone(),
+            "/db",
+            &set.id,
+            0,
+            &modes,
+            &settings(false),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "retrieval only spends no model call"
+    );
+    assert_eq!(
+        cells.iter().map(|c| c.mode).collect::<Vec<_>>(),
+        vec![RagMode::Text, RagMode::HybridBfs]
+    );
+    for cell in &cells {
+        assert!(cell.error.is_none(), "{:?}", cell.error);
+        assert!(cell.context_recall.unwrap() > 0.0, "{cell:?}");
+        assert_eq!(cell.keyword_recall, None, "no answer to check");
+    }
+    assert!(
+        service.runs.list("/db", 10).is_empty(),
+        "evaluation runs stay out of the history"
+    );
+
+    let (saved, event) = service
+        .save_eval_report(
+            "/db",
+            &set.id,
+            super::service::LabService::eval_modes(&modes, &params).unwrap(),
+            &settings(false),
+            &params,
+            cells,
+        )
+        .unwrap();
+    assert_eq!(saved.reports.len(), 1);
+    assert!(event.label.contains("Marriages"), "{}", event.label);
+    let summary = super::evals::summarize(&saved.reports[0]);
+    assert_eq!(summary.len(), 2);
+    assert!(summary.iter().all(|m| m.context_recall.is_some()));
+
+    // With the model: the answer is scored too.
+    let cells = service
+        .eval_question(
+            graph.clone(),
+            "/db",
+            &set.id,
+            0,
+            &[RagMode::Text],
+            &settings(false),
+            &super::rag::RagParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+    assert!(cells[0].keyword_recall.is_some());
+}
+
+#[tokio::test]
+async fn retrieval_only_skips_chat_consent_but_not_embedder_consent() {
+    use super::rag::{RagMode, RagParams};
+    use super::service::LabError;
+
+    let (base, chat_calls) = mock_server().await;
+    let runs = tempfile::tempdir().unwrap();
+    let mut service = tui_service(&base, runs.path(), true);
+    let mut providers = (*service.providers).clone();
+    providers.push(ProviderConfig {
+        id: "hosted-embed".into(),
+        label: "Hosted embeddings".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: base.clone(),
+        api_key: None,
+        remote: true,
+        supports_embeddings: true,
+    });
+    service.providers = Arc::new(providers);
+    let retrieval = RagParams {
+        retrieval_only: true,
+        ..Default::default()
+    };
+    let remote_chat = RunSettings {
+        chat_provider: "hosted".into(),
+        ..settings(false)
+    };
+    // A remote chat model is not used when only retrieving locally.
+    let (_, _, remote) = service
+        .prepare(&remote_chat, &retrieval, RagMode::Text, false)
+        .await
+        .unwrap();
+    assert!(!remote);
+    // Global needs the model to retrieve, so it still asks.
+    assert!(matches!(
+        service
+            .prepare(&remote_chat, &retrieval, RagMode::Global, false)
+            .await,
+        Err(LabError::ConsentRequired(_))
+    ));
+    // The question is still embedded remotely: that asks too.
+    let remote_embed = RunSettings {
+        embed_provider: Some("hosted-embed".into()),
+        embed_model: Some("mock-embed".into()),
+        ..settings(false)
+    };
+    assert!(matches!(
+        service
+            .prepare(&remote_embed, &retrieval, RagMode::Vector, false)
+            .await,
+        Err(LabError::ConsentRequired(_))
+    ));
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
 }
 
 /// Polls the screen until `done` holds, collecting timeline records.
@@ -847,6 +1013,34 @@ async fn tui_lab_prepares_compares_records_and_links_nodes() {
         LabOutcome::FocusNode(id) => assert!(context.contains(&id), "{id}"),
         other => panic!("expected a node, got {other:?}"),
     }
+
+    // The picked run becomes an evaluation question; a retrieval-only
+    // evaluation then scores it in the ticked modes and shows the matrix.
+    screen.command("eval add Marriages");
+    pump(&mut screen, &mut records, |s| !s.test_state().3).await;
+    screen.command("eval run Marriages");
+    pump(&mut screen, &mut records, |s| s.eval_view_name().is_some()).await;
+    assert!(
+        records.iter().any(|r| r.label == "lab: eval Marriages"),
+        "{records:?}"
+    );
+    let backend = ratatui::backend::TestBackend::new(140, 40);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| screen.draw(f, f.area())).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        text.contains("Evaluation") && text.contains("mean"),
+        "{text}"
+    );
+    screen.handle_key(key(KeyCode::Esc));
+    assert!(screen.eval_view_name().is_none());
+    assert!(screen.command("eval run").contains("usage"));
 
     // The screen renders runs, the trace and the header.
     let backend = ratatui::backend::TestBackend::new(140, 40);
