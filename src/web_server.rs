@@ -589,7 +589,7 @@ async fn reference() -> Json<ReferencePayload> {
                     ReferenceItem {
                         label: "Florentine Families",
                         description: "Dataset pequeño y útil para probar queries, graph y algoritmos.",
-                        snippet: "python nopaldb/examples/florentine_families_dataset.py --output /tmp/florentine_families.db --force",
+                        snippet: "python nopaldb/examples/florentine_families_dataset.py --db /tmp/florentine_families.db --reset",
                         kind: "command",
                         runnable: false,
                     },

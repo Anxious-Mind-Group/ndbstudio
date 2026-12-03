@@ -37,7 +37,10 @@ pub fn to_tabular_result(result: NqlResult) -> TabularResult {
                 "nodes_deleted".to_string(),
                 "edges_deleted".to_string(),
                 "nodes_updated".to_string(),
+                "edges_updated".to_string(),
                 "properties_changed".to_string(),
+                "nodes_unchanged".to_string(),
+                "matched".to_string(),
             ],
             rows: vec![vec![
                 write.nodes_created.to_string(),
@@ -45,7 +48,10 @@ pub fn to_tabular_result(result: NqlResult) -> TabularResult {
                 write.nodes_deleted.to_string(),
                 write.edges_deleted.to_string(),
                 write.nodes_updated.to_string(),
+                write.edges_updated.to_string(),
                 write.properties_changed.to_string(),
+                write.nodes_unchanged.to_string(),
+                write.matched_ids.len().to_string(),
             ]],
         },
         NqlResult::Index(message) | NqlResult::Message(message) => TabularResult {

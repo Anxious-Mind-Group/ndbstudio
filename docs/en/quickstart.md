@@ -7,19 +7,19 @@
 From repository root:
 
 ```bash
-cargo run -p ndbstudio -- ./path/to/your.db
+cargo run -- ./path/to/your.db
 ```
 
 Example:
 
 ```bash
-cargo run -p ndbstudio -- ../synthetic_offshore/data/synthetic_offshore.db
+cargo run -- ../synthetic_offshore/data/synthetic_offshore.db
 ```
 
 Disable loading screen:
 
 ```bash
-NDBSTUDIO_NO_LOADING=1 cargo run -p ndbstudio -- ./path/to/your.db
+NDBSTUDIO_NO_LOADING=1 cargo run -- ./path/to/your.db
 ```
 
 ## Basic flow

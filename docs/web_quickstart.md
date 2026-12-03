@@ -19,41 +19,31 @@ Comparte la misma lógica Rust del TUI, pero la expone en navegador con:
 
 ## 2) Ejecutar desde el repo
 
-Desde la raíz del workspace:
+Desde la raíz de este repo (la feature `web` viene activada por defecto):
 
 ```bash
-cargo run -p ndbstudio --features web -- --web
+cargo run -- --web
 ```
 
 Para abrir directo un proyecto/DB existente:
 
 ```bash
-cargo run -p ndbstudio --features web -- --web ./ruta/a/tu.db
+cargo run -- --web ./ruta/a/tu.db
 ```
 
-Ejemplo:
+Ejemplo con la base de las familias florentinas, generada con el motor actual. El script está en el repo de [`nopaldb`](https://github.com/sharop/nopaldb) y usa el paquete de Python (`pip install nopaldb`):
 
 ```bash
-cargo run -p ndbstudio --features web -- --web ../NDB-QA/test_dbs/florentine_families.db
-```
-
-Con `make`:
-
-```bash
-make run-studio-web DB=../NDB-QA/test_dbs/florentine_families.db
+python nopaldb/examples/florentine_families_dataset.py --db /tmp/florentine_families.db --reset
+cargo run -- --web /tmp/florentine_families.db
 ```
 
 Puerto/bind custom:
 
 ```bash
-cargo run -p ndbstudio --features web -- --web ./ruta/a/tu.db --bind 127.0.0.1:4040
+cargo run -- --web ./ruta/a/tu.db --bind 127.0.0.1:4040
 ```
 
-o:
-
-```bash
-make run-studio-web DB=./ruta/a/tu.db BIND=127.0.0.1:4040
-```
 
 ## 3) Abrir en navegador
 
@@ -143,65 +133,14 @@ find n from (n) limit 25
    - el sidebar mantiene su estado
    - el tab activo se restaura
 
-## 6) Packaging para QA
-
-El binario empaquetado de `ndbstudio` ahora debe incluir la feature `web`.
-
-Build local:
+## 6) Build de release
 
 ```bash
-make build-studio
+cargo build --release
+# binario: ./target/release/ndbstudio
 ```
 
-Paquete tarball:
-
-```bash
-make package-studio
-```
-
-Tarball explícito para Web:
-
-```bash
-make package-studio-web
-```
-
-Suite QA completa:
-
-```bash
-make package-qa
-```
-
-Suite QA enfocada en Web:
-
-```bash
-make package-qa-web DB=../NDB-QA/test_dbs/florentine_families.db
-```
-
-App bundle macOS para QA:
-
-```bash
-make package-studio-web-app
-```
-
-App bundle macOS con smoke test previo:
-
-```bash
-make package-qa-web-app DB=../NDB-QA/test_dbs/florentine_families.db
-```
-
-Firma y notarización (macOS):
-
-```bash
-export CODESIGN_IDENTITY="Developer ID Application: Tu Nombre (TEAMID)"
-export NOTARY_PROFILE="ndbstudio-notary"
-make notarize-studio-web-app
-```
-
-Smoke test local del backend web:
-
-```bash
-make smoke-studio-web DB=../NDB-QA/test_dbs/florentine_families.db
-```
+Los scripts de empaquetado, bundle macOS y notarización vivían en el `Makefile` del monorepo de `nopaldb` y no se trajeron a este repo tras el split.
 
 ## 7) Notas operativas
 
@@ -210,28 +149,7 @@ make smoke-studio-web DB=../NDB-QA/test_dbs/florentine_families.db
 - El frontend se sirve directamente desde el binario Rust.
 - La workbench usa una paleta minimalista nueva y un icono web ligero de NopalDB.
 - `Graph` no reemplaza el dataset completo al correr una query: cambia a `Result Focus` cuando el resultado es interpretable como nodos, pares `source/target`, o cuando la query describe un patrón de grafo y solo proyecta propiedades/aliases.
-- En macOS puedes generar `NDBStudioWeb.app`, que abre selector de DB y lanza el navegador.
-- Para distribuir fuera de tu máquina, Apple recomienda firmar con `Developer ID Application` y notarizar con `notarytool`.
 - Si el binario fue compilado sin `web`, `--web` fallará con un mensaje explícito.
-
-### Notarización rápida
-
-Guarda primero las credenciales del perfil una sola vez:
-
-```bash
-xcrun notarytool store-credentials "ndbstudio-notary" \
-  --apple-id "tu-apple-id@example.com" \
-  --team-id "TEAMID" \
-  --password "app-specific-password"
-```
-
-Luego:
-
-```bash
-export CODESIGN_IDENTITY="Developer ID Application: Tu Nombre (TEAMID)"
-export NOTARY_PROFILE="ndbstudio-notary"
-make notarize-studio-web-app
-```
 
 ## 8) Troubleshooting rápido
 
@@ -240,7 +158,7 @@ make notarize-studio-web-app
 Usa otro bind:
 
 ```bash
-make run-studio-web DB=./ruta/a/tu.db BIND=127.0.0.1:4040
+cargo run -- --web ./ruta/a/tu.db --bind 127.0.0.1:4040
 ```
 
 ### El binario no acepta `--web`
@@ -248,7 +166,7 @@ make run-studio-web DB=./ruta/a/tu.db BIND=127.0.0.1:4040
 Recompila con la feature:
 
 ```bash
-cargo build -p ndbstudio --release --features web
+cargo build --release
 ```
 
 ### No carga el frontend

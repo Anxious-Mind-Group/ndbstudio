@@ -196,8 +196,19 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 
 /// Basic NQL syntax highlighting
 fn highlight_nql(line: &str) -> Vec<Span<'_>> {
-    let keywords = ["find", "from", "where", "order", "by", "limit", "add", "delete", "update"];
-    let functions = ["pagerank", "shortestPath", "louvain", "betweenness"];
+    // Same list as `web/editor.js` (NQL_KEYWORDS / NQL_FUNCTIONS).
+    let keywords = [
+        "find", "from", "where", "group", "by", "having", "order", "limit", "offset", "at",
+        "timestamp", "export", "with", "add", "update", "set", "delete", "upsert", "create",
+        "unique", "drop", "index", "explain", "profile", "asc", "desc", "and", "or", "not", "as",
+        "on", "type", "in", "like", "distinct", "hash", "btree", "fulltext", "taxonomy", "true",
+        "false", "null",
+    ];
+    let functions = [
+        "count", "sum", "avg", "min", "max", "pagerank", "betweenness", "clustering", "degree",
+        "shortestpath", "community", "leiden", "similar_to", "hybrid", "knn_nodes",
+        "has_embedding", "instanceof",
+    ];
     
     let mut spans = Vec::new();
     let mut current = String::new();
@@ -209,7 +220,10 @@ fn highlight_nql(line: &str) -> Vec<Span<'_>> {
         
         let style = if keywords.contains(&word.to_lowercase().as_str()) {
             Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)
-        } else if functions.iter().any(|f| word.contains(f)) {
+        } else if functions
+            .iter()
+            .any(|f| word.to_lowercase().contains(f))
+        {
             Style::default().fg(Color::LightGreen)
         } else if word.starts_with('"') || word.starts_with('\'') {
             Style::default().fg(Color::LightYellow)

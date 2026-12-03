@@ -1757,6 +1757,7 @@ pub fn map_invalidation_to_change_kind(invalidation: QueryInvalidation) -> Chang
 pub fn classify_change_kind_from_query(query: &str) -> ChangeKind {
     let normalized = query.trim().to_ascii_lowercase();
     if normalized.starts_with("create index")
+        || normalized.starts_with("create unique index")
         || normalized.starts_with("drop index")
         || normalized.starts_with("create fulltext index")
         || normalized.starts_with("drop fulltext index")
@@ -1765,6 +1766,7 @@ pub fn classify_change_kind_from_query(query: &str) -> ChangeKind {
     } else if normalized.starts_with("add ")
         || normalized.starts_with("delete ")
         || normalized.starts_with("update ")
+        || normalized.starts_with("upsert ")
     {
         ChangeKind::DataWrite
     } else {
@@ -1814,6 +1816,7 @@ fn classify_cache_invalidation(statement: &str, result: &NqlResult) -> QueryInva
     let normalized = statement.trim().to_ascii_lowercase();
 
     if normalized.starts_with("create index")
+        || normalized.starts_with("create unique index")
         || normalized.starts_with("drop index")
         || normalized.starts_with("create fulltext index")
         || normalized.starts_with("drop fulltext index")
@@ -1828,6 +1831,7 @@ fn classify_cache_invalidation(statement: &str, result: &NqlResult) -> QueryInva
                 + write.nodes_deleted
                 + write.edges_deleted
                 + write.nodes_updated
+                + write.edges_updated
                 + write.properties_changed;
             if changes == 0 {
                 QueryInvalidation::None
@@ -1931,6 +1935,57 @@ mod tests {
     use nopaldb::PropertyValue;
     #[cfg(feature = "web")]
     use std::collections::HashMap;
+
+    fn write_result(edges_updated: usize) -> nopaldb::WriteResult {
+        nopaldb::WriteResult {
+            nodes_created: 0,
+            edges_created: 0,
+            nodes_deleted: 0,
+            edges_deleted: 0,
+            nodes_updated: 0,
+            edges_updated,
+            properties_changed: 0,
+            created_ids: Vec::new(),
+            nodes_unchanged: 0,
+            matched_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn edge_only_update_invalidates_data() {
+        let result = nopaldb::NqlResult::Write(write_result(1));
+        assert_eq!(
+            super::classify_cache_invalidation("update ...", &result),
+            super::QueryInvalidation::Data
+        );
+        let unchanged = nopaldb::NqlResult::Write(write_result(0));
+        assert_eq!(
+            super::classify_cache_invalidation("upsert ...", &unchanged),
+            super::QueryInvalidation::None
+        );
+    }
+
+    #[test]
+    fn unique_index_is_a_schema_change() {
+        let result = nopaldb::NqlResult::Index("ok".to_string());
+        assert_eq!(
+            super::classify_cache_invalidation("create unique index on Person(email)", &result),
+            super::QueryInvalidation::Schema
+        );
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn upsert_is_a_data_write() {
+        assert_eq!(
+            super::classify_change_kind_from_query("upsert (p:Person {email: \"a@b.c\"})"),
+            crate::session::ChangeKind::DataWrite
+        );
+        assert_eq!(
+            super::classify_change_kind_from_query("create unique index on Person(email)"),
+            crate::session::ChangeKind::SchemaWrite
+        );
+    }
 
     #[test]
     fn database_name_returns_filename() {

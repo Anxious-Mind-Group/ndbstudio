@@ -34,34 +34,33 @@ A minimalist, keyboard-driven TUI for exploring NopalDB graph databases. Built f
 
 ## Installation 🚀
 
-### From Workspace (Recommended)
-
 ```bash
-# From NopalDB root directory
-cd nopaldb
-cargo build --release
-
-# NDStudio binary will be at:
-# ./target/release/ndstudio
+git clone https://github.com/Anxious-Mind-Group/ndbstudio
+cd ndbstudio
+cargo install --path .        # installs the `ndbstudio` binary
+# or: cargo build --release   # binary at ./target/release/ndbstudio
 ```
 
-### Standalone Installation
-
-```bash
-cd ndstudio
-cargo install --path .
-```
+The `web` feature (local browser workbench) is on by default.
 
 ## Quick Start 📖
 
 ```bash
-# Open a database
-ndstudio path/to/database.db
+# Terminal UI
+ndbstudio path/to/database.db
 
-# Examples
-ndstudio ./fraud_graph.db
-ndstudio ~/data/synthetic_offshore.db
+# Web workbench on http://127.0.0.1:3737
+ndbstudio --web path/to/database.db
+ndbstudio --web path/to/database.db --bind 127.0.0.1:4040
 ```
+
+A small sample database (Florentine families) can be generated with the
+engine's Python package: `pip install nopaldb`, then run
+`nopaldb/examples/florentine_families_dataset.py --db /tmp/florentine_families.db --reset`
+from the [`nopaldb`](https://github.com/sharop/nopaldb) repo.
+
+More: [docs/quickstart.md](docs/quickstart.md) (TUI), [docs/web_quickstart.md](docs/web_quickstart.md) (web),
+[docs/keybindings.md](docs/keybindings.md), [docs/commands.md](docs/commands.md).
 
 ## Usage Guide ⌨️
 
@@ -136,7 +135,7 @@ q, Esc          Return to Normal mode
 
 ### 1. Start NDStudio
 ```bash
-ndstudio fraud_detection.db
+ndbstudio fraud_detection.db
 ```
 
 ### 2. Write a Query
@@ -182,33 +181,17 @@ Press `s` to see database structure:
 ## Architecture 🏗️
 
 ```
-ndstudio/
-├── src/
-│   ├── main.rs           # Entry point & event loop
-│   ├── app.rs            # Application state machine
-│   │
-│   ├── ui/               # User interface components
-│   │   ├── mod.rs        # Layout manager
-│   │   ├── editor.rs     # Query editor widget
-│   │   ├── results.rs    # Results table widget
-│   │   ├── schema.rs     # Schema browser widget
-│   │   └── history.rs    # Query history widget
-│   │
-│   ├── engine/           # Query execution
-│   │   ├── mod.rs
-│   │   └── executor.rs   # NopalDB integration
-│   │
-│   ├── commands/         # Command handlers
-│   │   ├── mod.rs
-│   │   └── handlers.rs   # :command implementations
-│   │
-│   └── config/           # Configuration
-│       ├── mod.rs
-│       └── keybindings.rs
-│
-├── Cargo.toml
-└── README.md
+src/
+├── main.rs          # argument parsing; dispatches to the TUI or the web server (--web)
+├── app.rs           # TUI state machine: modes, keybindings, :commands, panels
+├── ui/              # ratatui widgets (editor, results, schema, graph, history, timeline…)
+├── engine/mapper.rs # NqlResult -> table rows (shared by TUI and web)
+├── session.rs       # persistent session: tabs, timeline, query DAG, saved queries
+├── workbench.rs     # query runs, cache invalidation, project registry, graph snapshots
+└── web_server.rs    # axum JSON API + embedded frontend (web/*.js, styles.css)
 ```
+
+See [docs/architecture.md](docs/architecture.md) and [docs/ADR_REPL_WORKBENCH.md](docs/ADR_REPL_WORKBENCH.md).
 
 ## Design Philosophy 🎨
 
@@ -252,54 +235,34 @@ pub const SUCCESS: Color = Color::Rgb(142, 192, 124);
 ### Custom Keybindings
 See `src/config/keybindings.rs` (coming soon)
 
-## Development Status 📊
+## Engine compatibility
 
-**Current Version**: 0.1.0-alpha
+| ndbstudio | `nopaldb` engine | Database format |
+|---|---|---|
+| 0.6.x | 0.11.x (0.11.10 or later) | redb |
+| 0.5.x (tag `v0.5.1`) | 0.5.x | sled |
 
-### Implemented ✅
-- [x] Core TUI framework
-- [x] Query editor with syntax highlighting
-- [x] Results table view
-- [x] Schema browser
-- [x] Query history
-- [x] Vim-style navigation
-- [x] Command mode
-- [x] NopalDB integration (in progress)
+Since 0.6.0 ndbstudio does not open sled databases: the engine removed sled in 0.8.0.
+To migrate one, follow `docs/MIGRATION_0.6.md` in the engine repo (`nopaldb migrate` with the 0.7 CLI).
 
-### In Progress 🔄
-- [ ] Real NopalDB query execution
-- [ ] Schema introspection from DB
-- [ ] Export functionality
-- [ ] Error display improvements
-
-### Planned 🔮
-- [ ] Autocomplete engine
-- [ ] Query plan visualizer
-- [ ] Statistics view
-- [ ] Persistent history (SQLite)
-- [ ] Saved queries
-- [ ] Custom themes
-- [ ] ASCII graph visualization
+NQL semantics changed between 0.5 and 0.11 (result column names, integer division,
+`degree(n)` aggregation, `not` as a keyword…). Saved queries may return different
+results; see `docs/UPGRADING_0.10.md` in the engine repo.
 
 ## Contributing 🤝
 
-NDStudio is part of the NopalDB project. Contributions welcome!
+NDStudio is part of the NopalDB project. Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Development Setup
 
 ```bash
-# Clone NopalDB
-git clone https://github.com/sharop/nopaldb
-cd nopaldb
+git clone https://github.com/Anxious-Mind-Group/ndbstudio
+cd ndbstudio
 
-# Build NDStudio
-cargo build -p ndstudio
-
-# Run
-cargo run -p ndstudio -- test.db
-
-# Run tests
-cargo test -p ndstudio
+cargo build --all-features
+cargo run -- test.db          # TUI
+cargo run -- --web test.db    # web
+cargo test                    # unit + engine contract tests
 ```
 
 ### Code Style
@@ -309,7 +272,7 @@ cargo test -p ndstudio
 cargo fmt
 
 # Lint
-cargo clippy -- -D warnings
+cargo clippy --all-features -- -D warnings
 ```
 
 ## Troubleshooting 🔧
@@ -337,7 +300,7 @@ cargo build --release
 
 # Profile with flamegraph
 cargo install flamegraph
-sudo cargo flamegraph -p ndstudio -- test.db
+sudo cargo flamegraph -- test.db
 ```
 
 ## FAQ ❓
@@ -354,7 +317,7 @@ A: NDStudio is terminal-based, keyboard-first, and designed for NopalDB's unique
 ## Resources 📚
 
 - [NopalDB Documentation](https://github.com/sharop/nopaldb)
-- [NQL Language Guide](../../docs/nql.md)
+- NQL reference: `docs/en/NQL_REFERENCE.md` in the [nopaldb](https://github.com/sharop/nopaldb) repo
 - [ratatui Documentation](https://docs.rs/ratatui/)
 
 ## License 📄

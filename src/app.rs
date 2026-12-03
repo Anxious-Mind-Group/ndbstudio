@@ -3520,6 +3520,7 @@ where
 fn classify_change_kind_from_query(query: &str) -> ChangeKind {
     let normalized = query.trim().to_ascii_lowercase();
     if normalized.starts_with("create index")
+        || normalized.starts_with("create unique index")
         || normalized.starts_with("drop index")
         || normalized.starts_with("create fulltext index")
         || normalized.starts_with("drop fulltext index")
@@ -3528,6 +3529,7 @@ fn classify_change_kind_from_query(query: &str) -> ChangeKind {
     } else if normalized.starts_with("add ")
         || normalized.starts_with("delete ")
         || normalized.starts_with("update ")
+        || normalized.starts_with("upsert ")
     {
         ChangeKind::DataWrite
     } else {

@@ -104,7 +104,7 @@ limit 10
 
 ## Analisis completo recomendado
 
-Para un caso de analisis de red end-to-end, usa el tutorial oficial:
+Para un caso de analisis de red end-to-end, usa el tutorial oficial del repo [`nopaldb`](https://github.com/sharop/nopaldb):
 
 - `docs/tutorial/acto_1_florentine/README.md`
-- Dataset generator: `nopaldb/examples/florentine_families_dataset.py`
+- Dataset generator: `nopaldb/examples/florentine_families_dataset.py --db <ruta> --reset` (requiere `pip install nopaldb`)

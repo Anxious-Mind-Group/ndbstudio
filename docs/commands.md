@@ -54,7 +54,7 @@ Notas:
 Requiere activar:
 
 ```bash
-NDBSTUDIO_SESSION_V2=1 cargo run -p ndbstudio -- <db_path>
+NDBSTUDIO_SESSION_V2=1 cargo run -- <db_path>
 ```
 
 Timeline:
