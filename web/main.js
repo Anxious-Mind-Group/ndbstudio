@@ -152,6 +152,7 @@ const els = {
   graphPane: document.getElementById("graphPane"),
   graphTypeFilter: document.getElementById("graphTypeFilter"),
   graphShowLabNodes: document.getElementById("graphShowLabNodes"),
+  graphBackToLab: document.getElementById("graphBackToLab"),
   graphSearchInput: document.getElementById("graphSearchInput"),
   graphSearchNextButton: document.getElementById("graphSearchNextButton"),
   graphSearchMeta: document.getElementById("graphSearchMeta"),

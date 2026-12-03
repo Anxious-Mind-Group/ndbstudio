@@ -115,6 +115,7 @@ async function initLab() {
   els.tabLab.hidden = false;
   els.tabLab.addEventListener("click", () => setWorkspaceTab("lab"));
   bindLabEvents();
+  bindLabEvalEvents();
   labEl("labDbModel").value = lab.prefs.dbModel || "";
   renderLabWideToggle();
   renderLabModes();
@@ -148,7 +149,7 @@ async function refreshLab() {
     renderSuggestedQueries(state.workspace.schema);
   }
   if (state.uiPrefs.workspaceTab === "graph") renderGraphPane();
-  await Promise.all([loadLabModels(), loadLabHistory(), loadLabCommunities()]);
+  await Promise.all([loadLabModels(), loadLabHistory(), loadLabCommunities(), loadLabEvals()]);
 }
 
 function renderLabProviders() {
@@ -391,6 +392,13 @@ function renderLabWideToggle() {
   button.setAttribute("aria-pressed", String(!wide));
 }
 
+// "← Back to Lab" in the Graph tab: return to the card that was left.
+function backToLab() {
+  const target = lab.returnTo;
+  setWorkspaceTab("lab");
+  if (target) requestAnimationFrame(() => window.scrollTo({ top: target.scrollY }));
+}
+
 function setRunStatus(text, kind) {
   const status = labEl("labRunStatus");
   status.textContent = text;
@@ -521,9 +529,6 @@ function renderRunCard(run, nodes, seedStats = { counts: new Map(), runs: 0 }) {
         <span class="lab-hint">${s.score.toFixed(3)}${s.text_rank != null ? ` · text #${s.text_rank}` : ""}${s.vector_rank != null ? ` · vec #${s.vector_rank}` : ""}</span></li>`,
     )
     .join("");
-  const steps = (run.steps || [])
-    .map((s) => `<tr><td>${escapeHtml(s.name)}</td><td>${formatMs(s.ms)}</td><td>${escapeHtml(s.detail)}</td></tr>`)
-    .join("");
   const tools = (run.tool_calls || [])
     .map(
       (t) => `<li class="${t.ok ? "" : "lab-error"}"><code>${escapeHtml(t.name)}</code> ${escapeHtml(JSON.stringify(t.arguments))}
@@ -543,18 +548,101 @@ function renderRunCard(run, nodes, seedStats = { counts: new Map(), runs: 0 }) {
       ${run.remote ? `<span class="badge badge-accent">remote</span>` : ""}
     </header>
     <div class="lab-answer">${run.error ? `<p class="lab-error">${escapeHtml(run.error)}</p>` : ""}${renderAnswer(run, nodes)}</div>
-    <div class="lab-row">${
+    <div class="lab-context">${renderMiniGraph(run, nodes)}${
       contextCount
-        ? `<button class="ghost-button compact-button" type="button" data-action="show-graph" data-run="${id}">Show ${contextCount} context nodes in graph</button>`
+        ? `<button class="ghost-button compact-button" type="button" data-action="show-graph" data-run="${id}">Open ${contextCount} context nodes in the Graph tab</button>`
         : `<span class="lab-hint">No graph context${run.mode === "global" ? " (global mode reads community reports)" : ""}.</span>`
-    }</div>
+    }${run.error ? "" : `<button class="ghost-button compact-button" type="button" data-action="add-eval" data-run="${id}">Add to eval set</button>`}</div>
     <div>${seeds ? `<details open><summary>Seeds (${run.seeds.length})</summary><ul class="lab-list">${seeds}</ul></details>` : `<p class="lab-hint">No seeds.</p>`}</div>
     <div>${tools ? `<details><summary>Tool calls (${run.tool_calls.length})</summary><ul class="lab-list">${tools}</ul></details>` : ""}</div>
     <div>
-      ${steps ? `<details><summary>Steps</summary><table class="lab-steps">${steps}</table></details>` : ""}
+      ${renderWaterfall(run)}
       ${run.context_text ? `<details><summary>Context sent to the model${run.context_truncated ? " (truncated)" : ""}</summary><pre class="lab-pre">${escapeHtml(run.context_text)}</pre></details>` : ""}
     </div>
   </article>`;
+}
+
+// Steps run one after another; each bar starts where the previous ended.
+function renderWaterfall(run) {
+  const steps = run.steps || [];
+  if (!steps.length) return "";
+  const total = Math.max(steps.reduce((sum, step) => sum + step.ms, 0), 1);
+  let offset = 0;
+  const rows = steps
+    .map((step) => {
+      const left = (offset / total) * 100;
+      const width = Math.max((step.ms / total) * 100, 0.6);
+      offset += step.ms;
+      return `<li class="lab-wf-row">
+        <span class="lab-wf-name">${escapeHtml(step.name)}</span>
+        <span class="lab-wf-track" aria-hidden="true"><span class="lab-wf-bar lab-wf-${escapeHtml(step.name)}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></span></span>
+        <span class="lab-wf-ms">${formatMs(step.ms)}</span>
+        <span class="lab-wf-detail lab-hint">${escapeHtml(step.detail)}</span>
+      </li>`;
+    })
+    .join("");
+  return `<details><summary>Trace (${steps.length} steps, ${formatMs(total)})</summary><ol class="lab-waterfall">${rows}</ol></details>`;
+}
+
+// A small picture of the run's context: seeds on the inner ring, the rest
+// outside, edges as the run saw them. Picking a node names it in place.
+const MINI_GRAPH_MAX = 40;
+
+function ringPositions(ids, rx, ry, cx, cy) {
+  if (ids.length === 1) return new Map([[ids[0], [cx, cy]]]);
+  return new Map(
+    ids.map((id, i) => {
+      const angle = (i / ids.length) * Math.PI * 2 - Math.PI / 2;
+      return [id, [cx + rx * Math.cos(angle), cy + ry * Math.sin(angle)]];
+    }),
+  );
+}
+
+function renderMiniGraph(run, nodes) {
+  const ids = (run.context_node_ids || []).slice(0, MINI_GRAPH_MAX);
+  if (ids.length < 2) return "";
+  const seedIds = new Set((run.seeds || []).map((s) => s.id));
+  const cited = new Set(run.cited_ids || []);
+  let inner = ids.filter((id) => seedIds.has(id));
+  let outer = ids.filter((id) => !seedIds.has(id));
+  if (!inner.length) [inner, outer] = [outer, []];
+  const [w, h, pad] = [420, 200, 14];
+  const [cx, cy] = [w / 2, h / 2];
+  // With no outer ring the seeds use the whole area.
+  const innerScale = outer.length ? 0.45 : 1;
+  const pos = new Map([
+    ...ringPositions(inner, (cx - pad) * innerScale, (cy - pad) * innerScale, cx, cy),
+    ...ringPositions(outer, cx - pad, cy - pad, cx, cy),
+  ]);
+  const edges = (run.context_edges || []).filter((e) => pos.has(e.source) && pos.has(e.target));
+  const lines = edges
+    .map((e) => {
+      const [x1, y1] = pos.get(e.source);
+      const [x2, y2] = pos.get(e.target);
+      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"><title>${escapeHtml(e.edge_type)}</title></line>`;
+    })
+    .join("");
+  const dots = [...pos.entries()]
+    .map(([id, [x, y]]) => {
+      const name = escapeHtml(nodeName(nodes, id));
+      const cls = `lab-mini-node${seedIds.has(id) ? " is-seed" : ""}${cited.has(id) ? " is-cited" : ""}`;
+      return `<circle class="${cls}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${seedIds.has(id) ? 6 : 4.5}"
+        data-mini-node="${escapeHtml(id)}" data-name="${name}" tabindex="0" role="button" aria-label="${name}"><title>${name}</title></circle>`;
+    })
+    .join("");
+  const more = (run.context_node_ids || []).length - ids.length;
+  return `<figure class="lab-mini" data-run="${escapeHtml(run.id)}">
+    <svg viewBox="0 0 ${w} ${h}" role="group" aria-label="Context graph: ${pos.size} nodes, ${edges.length} edges">${lines}${dots}</svg>
+    <figcaption class="lab-hint lab-mini-caption">${pos.size} nodes · ${ids.filter((i) => seedIds.has(i)).length} seeds (filled) · ${ids.filter((i) => cited.has(i)).length} cited (ringed)${more > 0 ? ` · ${more} more not drawn` : ""}</figcaption>
+  </figure>`;
+}
+
+function pickMiniNode(circle) {
+  const figure = circle.closest(".lab-mini");
+  figure.querySelectorAll(".is-picked").forEach((el) => el.classList.remove("is-picked"));
+  circle.classList.add("is-picked");
+  const caption = figure.querySelector(".lab-mini-caption");
+  caption.innerHTML = `${escapeHtml(circle.dataset.name)} · <button class="lab-link" type="button" data-node="${escapeHtml(circle.dataset.miniNode)}" data-run="${escapeHtml(figure.dataset.run)}">open in the Graph tab</button>`;
 }
 
 function findRun(id) {
@@ -562,6 +650,7 @@ function findRun(id) {
 }
 
 function showRunInGraph(run, focusId = null) {
+  lab.returnTo = { scrollY: window.scrollY, runId: run.id };
   const ids = run.context_node_ids?.length ? run.context_node_ids : (run.seeds || []).map((s) => s.id);
   state.labGraphHint = {
     node_ids: ids,
@@ -849,18 +938,372 @@ function bindLabEvents() {
     saveLabPrefs();
   });
 
+  labEl("labResults").addEventListener("keydown", (event) => {
+    const circle = event.target.closest?.("[data-mini-node]");
+    if (circle && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      pickMiniNode(circle);
+    }
+  });
   labEl("labResults").addEventListener("click", (event) => {
-    const target = event.target.closest("[data-run]");
+    const circle = event.target.closest("[data-mini-node]");
+    if (circle) return pickMiniNode(circle);
+    const target = event.target.closest("[data-run]:not(.lab-mini)");
     if (!target) return;
     const run = findRun(target.dataset.run);
     if (!run) return;
     if (target.dataset.action === "show-graph") showRunInGraph(run);
+    else if (target.dataset.action === "add-eval") showAddToEval(run);
     else if (target.dataset.node) showRunInGraph(run, target.dataset.node);
   });
   labEl("labHistory").addEventListener("click", (event) => {
     const item = event.target.closest("[data-history]");
     if (item) openHistoryRun(item.dataset.history);
   });
+}
+
+// ── Evaluation sets ─────────────────────────────────────────────────────────
+// One line per question in the editor:
+//   question | anchors: Name, Name | expect: word, word
+
+lab.eval = { sets: [], selected: null, report: null, partial: null, abort: null };
+
+function evalSelected() {
+  return lab.eval.sets.find((s) => s.id === lab.eval.selected) || null;
+}
+
+async function loadLabEvals(selectId = null) {
+  try {
+    lab.eval.sets = (await api("/api/lab/evals")).sets || [];
+  } catch (err) {
+    lab.eval.sets = [];
+    labEl("labEvalStatus").textContent = labErrorInfo(err).message;
+  }
+  const wanted = selectId || lab.eval.selected || lab.prefs.evalSet;
+  lab.eval.selected = lab.eval.sets.some((s) => s.id === wanted) ? wanted : lab.eval.sets[0]?.id || null;
+  lab.eval.report = null;
+  lab.eval.partial = null;
+  renderLabEvals();
+}
+
+function renderLabEvals() {
+  const select = labEl("labEvalSet");
+  select.innerHTML = lab.eval.sets.length
+    ? lab.eval.sets
+        .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${s.questions.length} questions)</option>`)
+        .join("")
+    : `<option value="">no sets yet</option>`;
+  select.value = lab.eval.selected || "";
+  const set = evalSelected();
+  const running = lab.eval.abort !== null;
+  for (const id of ["labEvalEdit", "labEvalDelete", "labEvalRun"]) labEl(id).disabled = !set || running;
+  for (const id of ["labEvalSet", "labEvalNew", "labEvalReport"]) labEl(id).disabled = running;
+  const reports = set?.reports || [];
+  const reportSelect = labEl("labEvalReport");
+  reportSelect.hidden = !reports.length;
+  reportSelect.innerHTML = reports
+    .map((r, i) => `<option value="${i}">${escapeHtml(new Date(r.created_at).toLocaleString())} · ${escapeHtml(r.chat_model)}${r.retrieval_only ? " · retrieval only" : ""}</option>`)
+    .reverse()
+    .join("");
+  if (lab.eval.report === null && reports.length) lab.eval.report = reports.length - 1;
+  if (reports.length) reportSelect.value = String(lab.eval.report);
+  renderEvalMatrix();
+}
+
+function pct(value) {
+  return value === null || value === undefined ? "—" : `${Math.round(value * 100)}%`;
+}
+
+function scoreClass(value) {
+  if (value === null || value === undefined) return "lab-score-na";
+  return value >= 0.8 ? "lab-score-hi" : value >= 0.5 ? "lab-score-mid" : "lab-score-lo";
+}
+
+function renderEvalMatrix() {
+  const box = labEl("labEvalMatrix");
+  const set = evalSelected();
+  if (!set) {
+    box.innerHTML = `<p class="lab-hint">Create a set, or use "Add to eval set" on a run card.</p>`;
+    return;
+  }
+  const partial = lab.eval.partial;
+  const report = partial || (lab.eval.report !== null ? set.reports[lab.eval.report] : null);
+  if (!report) {
+    box.innerHTML = `<p class="lab-hint">${set.questions.length} questions, no report yet. Tick the modes above and run.</p>`;
+    return;
+  }
+  const modes = report.modes;
+  const label = (m) => LAB_MODES.find((x) => x.id === m)?.label || m;
+  const cell = (q, m) => report.cells.find((c) => c.question === q && c.mode === m);
+  const rows = set.questions
+    .map((question, qi) => {
+      const tds = modes
+        .map((m) => {
+          const c = cell(qi, m);
+          if (!c) return `<td class="lab-score-na">${partial ? "…" : "—"}</td>`;
+          if (c.error) return `<td class="lab-score-lo" title="${escapeHtml(c.error)}">error</td>`;
+          const tip = [
+            `seeds ${pct(c.seed_recall)} · context ${pct(c.context_recall)}`,
+            c.cited_recall !== null ? `cited ${pct(c.cited_recall)}` : "",
+            c.keyword_recall !== null ? `expected words ${pct(c.keyword_recall)}` : "",
+            c.missed_anchors.length ? `not reached: ${c.missed_anchors.join(", ")}` : "",
+            c.missed_keywords.length ? `missing words: ${c.missed_keywords.join(", ")}` : "",
+            `${formatMs(c.ms)}`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return `<td class="${scoreClass(c.context_recall)}" title="${escapeHtml(tip)}">
+            <strong>${pct(c.context_recall)}</strong><span class="lab-hint"> seeds ${pct(c.seed_recall)}${c.keyword_recall !== null ? ` · words ${pct(c.keyword_recall)}` : ""}</span></td>`;
+        })
+        .join("");
+      return `<tr><th scope="row" title="${escapeHtml(question.anchors.map((a) => a.name).join(", "))}">${escapeHtml(question.question)}</th>${tds}</tr>`;
+    })
+    .join("");
+  const means = modes
+    .map((m) => {
+      const cells = report.cells.filter((c) => c.mode === m && !c.error);
+      const avg = (key) => {
+        const values = cells.map((c) => c[key]).filter((v) => v !== null && v !== undefined);
+        return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+      };
+      const context = avg("context_recall");
+      return `<td class="${scoreClass(context)}"><strong>${pct(context)}</strong><span class="lab-hint"> seeds ${pct(avg("seed_recall"))}${report.retrieval_only ? "" : ` · cited ${pct(avg("cited_recall"))} · words ${pct(avg("keyword_recall"))}`}</span></td>`;
+    })
+    .join("");
+  const misses = set.questions
+    .flatMap((question, qi) =>
+      modes.map((m) => {
+        const c = cell(qi, m);
+        if (!c) return "";
+        const parts = c.error
+          ? [`error: ${c.error}`]
+          : [
+              c.missed_anchors.length ? `not reached: ${c.missed_anchors.join(", ")}` : "",
+              c.missed_keywords.length ? `missing words: ${c.missed_keywords.join(", ")}` : "",
+            ].filter(Boolean);
+        return parts.length
+          ? `<li><strong>${escapeHtml(label(m))}</strong> · ${escapeHtml(question.question)}: ${escapeHtml(parts.join("; "))}</li>`
+          : "";
+      }),
+    )
+    .filter(Boolean);
+  const details = misses.length
+    ? `<details class="lab-eval-misses"><summary>Details: ${misses.length} misses</summary><ul>${misses.join("")}</ul></details>`
+    : `<p class="lab-hint">Every anchor${report.retrieval_only ? "" : " and expected word"} was reached.</p>`;
+  box.innerHTML = `<table class="lab-summary-table lab-eval-table">
+    <caption class="lab-hint">Anchor recall in the context sent to the model (seeds in small type).</caption>
+    <thead><tr><th scope="col">Question</th>${modes.map((m) => `<th scope="col">${escapeHtml(label(m))}</th>`).join("")}</tr></thead>
+    <tbody>${rows}</tbody>
+    <tfoot><tr><th scope="row">Mean</th>${means}</tr></tfoot>
+  </table>${details}`;
+}
+
+function evalSetToText(set) {
+  return (set?.questions || [])
+    .map((q) =>
+      [
+        q.question,
+        q.anchors.length ? `anchors: ${q.anchors.map((a) => a.name).join(", ")}` : "",
+        q.expected.length ? `expect: ${q.expected.join(", ")}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | "),
+    )
+    .join("\n");
+}
+
+function evalTextToQuestions(text) {
+  const list = (value) => value.split(",").map((v) => v.trim()).filter(Boolean);
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [question, ...parts] = line.split("|").map((p) => p.trim());
+      const anchors = parts.find((p) => /^anchors?:/i.test(p));
+      const expect = parts.find((p) => /^expect(ed)?:/i.test(p));
+      return {
+        question,
+        anchors: anchors ? list(anchors.replace(/^anchors?:/i, "")) : [],
+        expected: expect ? list(expect.replace(/^expect(ed)?:/i, "")) : [],
+      };
+    });
+}
+
+function showEvalEditor(set = null) {
+  showModal(`
+    <h3>${set ? "Edit evaluation set" : "New evaluation set"}</h3>
+    <label class="field-label" for="evalName">Name</label>
+    <input id="evalName" class="path-input" type="text" value="${escapeHtml(set?.name || "")}" autofocus />
+    <label class="field-label" for="evalQuestions">Questions, one per line</label>
+    <textarea id="evalQuestions" class="path-input lab-eval-editor" rows="10" spellcheck="false"
+      placeholder="Which families married into the Medici? | anchors: Albizzi, Ridolfi | expect: Albizzi">${escapeHtml(evalSetToText(set))}</textarea>
+    <p class="lab-hint">Anchors are node names (or ids) a good retrieval should reach; "expect" lists words a good answer contains. Both are optional.${set?.reports.length ? " Changing or removing a question drops the stored reports; adding questions at the end keeps them." : ""}</p>
+    <p id="evalEditorError" class="lab-error" role="alert"></p>
+    <div class="modal-actions">
+      <button data-action="cancel" class="ghost-button" type="button">Cancel</button>
+      <button id="evalSave" type="button">Save</button>
+    </div>
+  `);
+  const save = els.modalContainer.querySelector("#evalSave");
+  save.addEventListener("click", async () => {
+    const name = els.modalContainer.querySelector("#evalName").value.trim();
+    const questions = evalTextToQuestions(els.modalContainer.querySelector("#evalQuestions").value);
+    const error = els.modalContainer.querySelector("#evalEditorError");
+    if (!name) return (error.textContent = "Give the set a name.");
+    if (!questions.length) return (error.textContent = "Write at least one question.");
+    save.disabled = true;
+    try {
+      const saved = await api("/api/lab/evals", {
+        method: "POST",
+        body: JSON.stringify({ id: set?.id || null, name, questions }),
+      });
+      closeModal();
+      await loadLabEvals(saved.id);
+      showToast(`Saved "${saved.name}"`);
+    } catch (err) {
+      error.textContent = labErrorInfo(err).message;
+      save.disabled = false;
+    }
+  });
+}
+
+function confirmEvalDelete() {
+  const set = evalSelected();
+  if (!set) return;
+  showModal(`
+    <h3>Delete "${escapeHtml(set.name)}"?</h3>
+    <p>Its ${set.questions.length} questions and ${set.reports.length} stored reports are removed. This cannot be undone.</p>
+    <div class="modal-actions">
+      <button data-action="cancel" class="ghost-button" type="button">Keep it</button>
+      <button id="evalDeleteConfirm" type="button">Delete</button>
+    </div>
+  `);
+  els.modalContainer.querySelector("#evalDeleteConfirm").addEventListener("click", async () => {
+    try {
+      await api(`/api/lab/evals/${encodeURIComponent(set.id)}`, { method: "DELETE" });
+      closeModal();
+      lab.eval.selected = null;
+      await loadLabEvals();
+      showToast(`Deleted "${set.name}"`);
+    } catch (err) {
+      showToast(labErrorInfo(err).message, "error");
+    }
+  });
+}
+
+async function runLabEval() {
+  const set = evalSelected();
+  if (!set || lab.eval.abort) return;
+  const retrievalOnly = labEl("labEvalRetrieval").checked;
+  const local = new Set(["vector", "text", "hybrid", "hybrid_bfs", "hybrid_ppr"]);
+  const modes = selectedModes().filter((m) => !retrievalOnly || local.has(m));
+  const status = labEl("labEvalStatus");
+  if (!modes.length) {
+    status.textContent = retrievalOnly
+      ? "Tick at least one of vector, text or the hybrid modes (global and agentic need the model)."
+      : "Tick at least one mode.";
+    return;
+  }
+  const settings = labSettings();
+  const params = { ...labParams(), retrieval_only: retrievalOnly };
+  lab.eval.abort = new AbortController();
+  lab.eval.partial = { modes, retrieval_only: retrievalOnly, cells: [] };
+  labEl("labEvalCancel").hidden = false;
+  renderLabEvals();
+  let cancelled = false;
+  try {
+    for (const [i] of set.questions.entries()) {
+      status.textContent = `question ${i + 1} of ${set.questions.length} in ${modes.length} mode${modes.length === 1 ? "" : "s"}…`;
+      try {
+        const cells = await labCall(
+          `/api/lab/evals/${encodeURIComponent(set.id)}/run`,
+          { question: i, modes, settings, params },
+          "This evaluation",
+          lab.eval.abort.signal,
+        );
+        lab.eval.partial.cells.push(...cells);
+      } catch (err) {
+        if (err.name === "AbortError" || err.message.startsWith("cancelled")) {
+          cancelled = true;
+          break;
+        }
+        throw err;
+      }
+      renderEvalMatrix();
+    }
+    if (cancelled) {
+      status.textContent = `Cancelled after ${new Set(lab.eval.partial.cells.map((c) => c.question)).size} questions; the partial result is not saved.`;
+    } else {
+      const saved = await api(`/api/lab/evals/${encodeURIComponent(set.id)}/report`, {
+        method: "POST",
+        body: JSON.stringify({ modes, settings, params, cells: lab.eval.partial.cells }),
+      });
+      Object.assign(set, saved);
+      lab.eval.partial = null;
+      lab.eval.report = set.reports.length - 1;
+      const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      status.textContent = `Done: ${plural(set.questions.length, "question")} × ${plural(modes.length, "mode")}.${retrievalOnly ? " No model calls." : ""}`;
+    }
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    lab.eval.abort = null;
+    labEl("labEvalCancel").hidden = true;
+    renderLabEvals();
+  }
+}
+
+function showAddToEval(run) {
+  const names = lab.eval.sets.map((s) => `<option value="${escapeHtml(s.name)}"></option>`).join("");
+  showModal(`
+    <h3>Add this question to an evaluation set</h3>
+    <p class="lab-hint">${escapeHtml(run.question)}</p>
+    <p class="lab-hint">Anchors: the ${run.cited_ids?.length ? `${run.cited_ids.length} nodes the answer cited` : "top 3 seeds"}. You can edit them afterwards.</p>
+    <label class="field-label" for="evalTarget">Set (a new name creates it)</label>
+    <input id="evalTarget" class="path-input" type="text" list="evalTargetNames" value="${escapeHtml(evalSelected()?.name || "")}" autofocus />
+    <datalist id="evalTargetNames">${names}</datalist>
+    <p id="evalAddError" class="lab-error" role="alert"></p>
+    <div class="modal-actions">
+      <button data-action="cancel" class="ghost-button" type="button">Cancel</button>
+      <button id="evalAddConfirm" type="button">Add</button>
+    </div>
+  `);
+  els.modalContainer.querySelector("#evalAddConfirm").addEventListener("click", async () => {
+    const setName = els.modalContainer.querySelector("#evalTarget").value.trim();
+    const error = els.modalContainer.querySelector("#evalAddError");
+    if (!setName) return (error.textContent = "Name the set.");
+    try {
+      const saved = await api("/api/lab/evals/from-run", {
+        method: "POST",
+        body: JSON.stringify({ set_name: setName, run_id: run.id }),
+      });
+      closeModal();
+      await loadLabEvals(saved.id);
+      showToast(`Added to "${saved.name}" (${saved.questions.length} questions)`);
+    } catch (err) {
+      error.textContent = labErrorInfo(err).message;
+    }
+  });
+}
+
+function bindLabEvalEvents() {
+  labEl("labEvalSet").addEventListener("change", (event) => {
+    lab.eval.selected = event.target.value || null;
+    lab.prefs.evalSet = lab.eval.selected;
+    saveLabPrefs();
+    lab.eval.report = null;
+    renderLabEvals();
+  });
+  labEl("labEvalReport").addEventListener("change", (event) => {
+    lab.eval.report = Number(event.target.value);
+    renderEvalMatrix();
+  });
+  labEl("labEvalNew").addEventListener("click", () => showEvalEditor(null));
+  labEl("labEvalEdit").addEventListener("click", () => showEvalEditor(evalSelected()));
+  labEl("labEvalDelete").addEventListener("click", confirmEvalDelete);
+  labEl("labEvalRun").addEventListener("click", runLabEval);
+  labEl("labEvalCancel").addEventListener("click", () => lab.eval.abort?.abort());
 }
 
 // The workbench reloads on project switches; keep the lab in step.

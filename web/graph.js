@@ -450,6 +450,12 @@ function createGraphSvgDom(subgraph) {
   // Create edge elements
   const edgeEls = new Map();
   const edgePaths = computeEdgePaths(subgraph.edges, state.graphNodePositions);
+  // Parallel edges of one type between the same two nodes (both directions)
+  // share one label, "TYPE ×n", instead of stacking n copies.
+  const pairKey = (e) => `${[e.source, e.target].sort().join("|")}:${e.edge_type || "edge"}`;
+  const pairCounts = new Map();
+  for (const ep of edgePaths) pairCounts.set(pairKey(ep.edge), (pairCounts.get(pairKey(ep.edge)) || 0) + 1);
+  const labelled = new Set();
   edgePaths.forEach((ep, idx) => {
     const g = document.createElementNS(svgNS, "g");
     g.dataset.edgeIdx = idx;
@@ -465,7 +471,12 @@ function createGraphSvgDom(subgraph) {
     label.setAttribute("text-anchor", "middle");
     label.setAttribute("x", ep.mx);
     label.setAttribute("y", ep.my - 5);
-    label.textContent = (ep.edge.edge_type || "edge").slice(0, 16);
+    const key = pairKey(ep.edge);
+    const count = pairCounts.get(key) || 1;
+    label.textContent = labelled.has(key)
+      ? ""
+      : `${(ep.edge.edge_type || "edge").slice(0, 16)}${count > 1 ? ` ×${count}` : ""}`;
+    labelled.add(key);
     g.appendChild(label);
 
     edgeG.appendChild(g);

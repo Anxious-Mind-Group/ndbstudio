@@ -234,14 +234,21 @@ impl WorkbenchState {
             }
         };
 
-        // Ensure parent directory exists before Graph::open
-        if let Some(parent) = Path::new(&resolved_path).parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create database directory {}", parent.display()))?;
-        }
-
-        let graph = open_graph(&resolved_path).await?;
-        let (session, session_restored) = load_or_create_session(&resolved_path)?;
+        // Registering the database that is already open (opened from the
+        // command line, say): keep its handle and session. Opening it again
+        // would hit the database lock.
+        let already_open = self.graph.is_some() && self.db_path == resolved_path;
+        let reopened = if already_open {
+            None
+        } else {
+            // Ensure parent directory exists before Graph::open
+            if let Some(parent) = Path::new(&resolved_path).parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create database directory {}", parent.display()))?;
+            }
+            let graph = open_graph(&resolved_path).await?;
+            Some((graph, load_or_create_session(&resolved_path)?))
+        };
 
         let now = chrono::Utc::now().to_rfc3339();
         let entry = ProjectEntry {
@@ -261,10 +268,12 @@ impl WorkbenchState {
         save_project_registry(&self.registry)?;
         let _ = update_recent_dbs(&resolved_path);
 
-        self.db_path = resolved_path;
-        self.graph = Some(graph);
-        self.session = session;
-        self.session_restored = session_restored;
+        if let Some((graph, (session, session_restored))) = reopened {
+            self.db_path = resolved_path;
+            self.graph = Some(graph);
+            self.session = session;
+            self.session_restored = session_restored;
+        }
         self.pending_db_path = None;
         self.persist_session()?;
 
@@ -1231,7 +1240,7 @@ pub async fn build_graph_snapshot(graph: &Graph) -> Result<GraphSnapshot> {
     })
 }
 
-fn preferred_node_display_label(node: &nopaldb::Node) -> String {
+pub(crate) fn preferred_node_display_label(node: &nopaldb::Node) -> String {
     for key in ["name", "title", "display_name", "iri", "code"] {
         if let Some(value) = node.properties.get(key)
             && let Some(text) = property_value_as_string_for_display(value)

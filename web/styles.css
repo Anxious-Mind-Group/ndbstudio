@@ -2258,3 +2258,56 @@ input:not([type="checkbox"]):not([type="radio"]) {
 .schema-artifacts { border-top: 1px dashed var(--line-strong); padding-top: 8px; }
 .schema-artifacts > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
 
+/* UX-30: skip link, visible only when focused. */
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -48px;
+  z-index: 10000;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 2px solid var(--focus-ring);
+  text-decoration: none;
+}
+.skip-link:focus { top: 12px; }
+#workspacePanel:focus { outline: none; }
+#workspacePanel:focus-visible { outline: 2px solid var(--focus-ring); }
+
+/* UX-21: trace as a waterfall. */
+.lab-waterfall { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.lab-wf-row { display: grid; grid-template-columns: 70px minmax(60px, 1fr) 58px; gap: 2px 8px; align-items: center; font-size: 0.82rem; }
+.lab-wf-name { font-family: var(--mono); }
+.lab-wf-track { position: relative; height: 10px; background: var(--surface-muted); border-radius: 4px; }
+.lab-wf-bar { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--accent-ink); }
+.lab-wf-generate, .lab-wf-map, .lab-wf-reduce, .lab-wf-llm { background: var(--alert-ink); }
+.lab-wf-ms { font-family: var(--mono); text-align: right; }
+.lab-wf-detail { grid-column: 2 / 4; }
+
+/* UX-20: mini context graph inside the card. */
+.lab-context { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.lab-mini { margin: 0; width: 100%; }
+.lab-mini svg { width: 100%; max-height: 200px; display: block; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 10px; }
+.lab-mini line { stroke: var(--line-strong); stroke-width: 1; }
+.lab-mini-node { fill: var(--surface); stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
+.lab-mini-node.is-seed { fill: var(--accent-soft); stroke: var(--accent-ink); }
+.lab-mini-node.is-cited { stroke: var(--alert-ink); stroke-width: 2.5; }
+.lab-mini-node.is-picked { fill: var(--accent-ink); }
+.lab-mini-node:focus-visible { outline: none; stroke: var(--focus-ring); stroke-width: 3; }
+.lab-link { background: none; border: 0; padding: 0; color: var(--accent-ink); text-decoration: underline; cursor: pointer; font: inherit; }
+[data-theme="dark"] .lab-link { background: none; color: var(--accent-ink); }
+
+/* UX-22: evaluation matrix. */
+.lab-eval-matrix { overflow-x: auto; }
+.lab-eval-table th[scope="row"] { max-width: 280px; white-space: normal; font-weight: 500; }
+.lab-eval-table td { text-align: center; }
+.lab-eval-table td .lab-hint { display: block; font-size: 0.75em; }
+.lab-eval-table tfoot th, .lab-eval-table tfoot td { border-top: 2px solid var(--line-strong); }
+.lab-score-hi { background: var(--accent-soft); color: var(--accent-ink); }
+.lab-score-mid { background: rgba(214, 160, 40, 0.16); }
+.lab-score-lo { background: var(--alert-soft); color: var(--alert-ink); }
+.lab-score-na { color: var(--muted); }
+.lab-eval-editor { font-family: var(--mono); font-size: 0.82rem; width: 100%; min-height: 180px; }
+.lab-eval-misses { margin-top: 8px; font-size: 0.85rem; }
+.lab-eval-misses ul { margin: 6px 0 0; padding-left: 18px; }

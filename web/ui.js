@@ -670,6 +670,10 @@ function renderWorkspaceTabs() {
     button.classList.toggle("is-active", isActive);
     view.classList.toggle("is-active", isActive);
     button.setAttribute("aria-selected", String(isActive));
+    // ARIA tabs: one tab stop for the strip, arrows move between tabs.
+    button.setAttribute("aria-controls", view.id);
+    button.tabIndex = isActive ? 0 : -1;
+    view.setAttribute("aria-labelledby", button.id);
   });
   const wideLab = active === "lab" && typeof labWideEnabled === "function" && labWideEnabled();
   document.querySelector(".workspace-shell")?.classList.toggle("lab-wide", wideLab);
@@ -683,7 +687,10 @@ function renderSidebar() {
 function setNavView(view) {
   state.navView = view === "workbench" ? "workbench" : "launcher";
   syncBrowserRoute();
-  renderNavigationShell();
+  // The project list is only drawn while the launcher shows; draw it now so
+  // it is not left as it was at start-up.
+  if (state.navView === "launcher") renderLauncher();
+  else renderNavigationShell();
 }
 
 function desiredRouteForView() {
@@ -865,7 +872,10 @@ function formatProjectTime(value) {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return value;
   const diffMs = Date.now() - parsed.getTime();
-  const diffHours = Math.max(1, Math.round(diffMs / (1000 * 60 * 60)));
+  const diffMinutes = Math.round(diffMs / (1000 * 60));
+  if (diffMinutes < 1) return "just now";
+  if (diffMinutes < 60) return `${diffMinutes} min ago`;
+  const diffHours = Math.round(diffMinutes / 60);
   if (diffHours < 24) return `${diffHours}h ago`;
   const diffDays = Math.round(diffHours / 24);
   if (diffDays < 30) return `${diffDays}d ago`;
@@ -1978,6 +1988,7 @@ function renderGraphPane() {
   renderGraphModeBanner(unfilteredSubgraph);
   renderGraphTypeFilterOptions(unfilteredSubgraph);
   let subgraph = applyLabArtifactFilter(applyGraphTypeFilter(unfilteredSubgraph));
+  if (els.graphBackToLab) els.graphBackToLab.hidden = !(state.labGraphHint && typeof backToLab === "function");
 
   // Filter hidden nodes
   if (subgraph && state.graphHiddenNodes.size > 0) {

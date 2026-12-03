@@ -22,15 +22,16 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager,
     tower::{StreamableHttpServerConfig, StreamableHttpService},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use super::communities::{self, BuildOptions};
+use super::evals::{EvalCell, EvalSet, ModeSummary, summarize};
 use super::ingest::EmbedRequest;
 use super::mcp_server::{self, LabMcpServer};
 use super::rag::{self, RagMode, RagParams, RagRun, RunSettings};
-use super::service::{LabError, LabEvent, LabService};
+use super::service::{EvalSetInput, LabError, LabEvent, LabService};
 use super::tools::GraphTools;
 use crate::workbench::WorkbenchState;
 
@@ -74,6 +75,11 @@ pub async fn router(
         .route("/api/lab/communities", get(communities_status))
         .route("/api/lab/communities/build", post(communities_build))
         .route("/api/lab/communities/reports", post(communities_reports))
+        .route("/api/lab/evals", get(eval_list).post(eval_save))
+        .route("/api/lab/evals/from-run", post(eval_from_run))
+        .route("/api/lab/evals/{id}", axum::routing::delete(eval_delete))
+        .route("/api/lab/evals/{id}/run", post(eval_run))
+        .route("/api/lab/evals/{id}/report", post(eval_report))
         .route("/api/lab/mcp/servers", get(mcp_servers))
         .route("/api/lab/mcp/reload", post(mcp_reload))
         .route("/api/lab/mcp/servers/{name}/connect", post(mcp_connect))
@@ -341,6 +347,145 @@ async fn execute_run(
         .map_err(lab_error)?;
     state.record(event).await;
     Ok(run)
+}
+
+// ── Evaluation sets ─────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct EvalSetView {
+    #[serde(flatten)]
+    set: EvalSet,
+    /// Per-mode means of each stored report, newest last.
+    summaries: Vec<Vec<ModeSummary>>,
+}
+
+fn eval_view(set: EvalSet) -> EvalSetView {
+    let summaries = set.reports.iter().map(summarize).collect();
+    EvalSetView { set, summaries }
+}
+
+async fn eval_list(State(state): State<LabState>) -> Result<Json<Value>, WebError> {
+    let (_, db_path) = state.graph().await?;
+    let sets = state.service.eval_sets(&db_path).map_err(lab_error)?;
+    Ok(Json(
+        json!({ "sets": sets.into_iter().map(eval_view).collect::<Vec<_>>() }),
+    ))
+}
+
+async fn eval_save(
+    State(state): State<LabState>,
+    Json(input): Json<EvalSetInput>,
+) -> Result<Json<EvalSetView>, WebError> {
+    let (graph, db_path) = state.graph().await?;
+    let set = state
+        .service
+        .save_eval(&graph, &db_path, input)
+        .await
+        .map_err(lab_error)?;
+    Ok(Json(eval_view(set)))
+}
+
+async fn eval_delete(
+    State(state): State<LabState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, WebError> {
+    let (_, db_path) = state.graph().await?;
+    state
+        .service
+        .delete_eval(&db_path, &id)
+        .map_err(lab_error)?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct FromRunRequest {
+    set_name: String,
+    run_id: String,
+}
+
+async fn eval_from_run(
+    State(state): State<LabState>,
+    Json(request): Json<FromRunRequest>,
+) -> Result<Json<EvalSetView>, WebError> {
+    let (graph, db_path) = state.graph().await?;
+    let run = state
+        .service
+        .runs
+        .get(&db_path, &request.run_id)
+        .ok_or_else(|| bad_request("no such run"))?;
+    let set = state
+        .service
+        .add_run_to_eval(&graph, &db_path, &request.set_name, &run)
+        .await
+        .map_err(lab_error)?;
+    Ok(Json(eval_view(set)))
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalRunRequest {
+    question: usize,
+    modes: Vec<RagMode>,
+    settings: RunSettings,
+    #[serde(default)]
+    params: RagParams,
+    #[serde(default)]
+    allow_remote: bool,
+}
+
+/// One question in every mode; the page calls it once per question so it
+/// can show progress and stop between questions.
+async fn eval_run(
+    State(state): State<LabState>,
+    Path(id): Path<String>,
+    Json(request): Json<EvalRunRequest>,
+) -> Result<Json<Vec<EvalCell>>, WebError> {
+    let (graph, db_path) = state.graph().await?;
+    let cells = state
+        .service
+        .eval_question(
+            graph,
+            &db_path,
+            &id,
+            request.question,
+            &request.modes,
+            &request.settings,
+            &request.params,
+            request.allow_remote,
+        )
+        .await
+        .map_err(lab_error)?;
+    Ok(Json(cells))
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalReportRequest {
+    modes: Vec<RagMode>,
+    settings: RunSettings,
+    #[serde(default)]
+    params: RagParams,
+    cells: Vec<EvalCell>,
+}
+
+async fn eval_report(
+    State(state): State<LabState>,
+    Path(id): Path<String>,
+    Json(request): Json<EvalReportRequest>,
+) -> Result<Json<EvalSetView>, WebError> {
+    let (_, db_path) = state.graph().await?;
+    let modes = LabService::eval_modes(&request.modes, &request.params).map_err(lab_error)?;
+    let (set, event) = state
+        .service
+        .save_eval_report(
+            &db_path,
+            &id,
+            modes,
+            &request.settings,
+            &request.params,
+            request.cells,
+        )
+        .map_err(lab_error)?;
+    state.record(event).await;
+    Ok(Json(eval_view(set)))
 }
 
 async fn run(

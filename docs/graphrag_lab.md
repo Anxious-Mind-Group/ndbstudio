@@ -104,6 +104,12 @@ Al comparar varios modos se hace una petición por modo: cada tarjeta se llena
 en cuanto termina la suya. **Cancel** corta la corrida en curso: el servidor la
 descarta y no queda en el historial. Las que ya terminaron se conservan.
 
+Cada tarjeta dibuja el contexto de la corrida como un grafo pequeño: las
+semillas van rellenas y los nodos citados con un anillo. Al pulsar un nodo se
+muestra su nombre, con un enlace para abrirlo en la pestaña Graph; ahí, "← Back
+to Lab" regresa a la tarjeta. Los pasos se ven como una cascada con el tiempo
+de cada uno.
+
 Con dos o más corridas, una tabla resume tiempo, llamadas, tokens, semillas,
 semillas compartidas, nodos de contexto y nodos citados. Las tarjetas alinean
 sus secciones y cada semilla se marca "in all" (la eligieron todos los modos)
@@ -117,6 +123,41 @@ Los tipos que escribe el laboratorio (`Community`, `Report`, `IN_COMMUNITY`,
 `PARENT_OF`, `SUMMARIZES`) van aparte: en el esquema se agrupan bajo "GraphRAG
 artifacts", no aparecen en las consultas sugeridas y el grafo los oculta salvo
 que marques "Show lab nodes" o formen parte del contexto de una corrida.
+
+## Conjuntos de evaluación
+
+Un conjunto de evaluación es una lista de preguntas, cada una con los nodos que
+una buena recuperación debería alcanzar (anclas) y, si se quiere, palabras que
+una buena respuesta contiene. En el editor, una línea por pregunta:
+
+```
+Which families married into the Medici? | anchors: Albizzi, Ridolfi | expect: Albizzi
+```
+
+Las anclas son nombres de nodo (como se ven en el grafo) o ids; un nombre que
+comparten varios nodos cuenta como alcanzado si se alcanza cualquiera de ellos.
+El conjunto no se guarda mientras un nombre no corresponda a ningún nodo.
+"Add to eval set" en la tarjeta de una corrida agrega su pregunta con los nodos
+que citó la respuesta (o las tres primeras semillas) como anclas.
+
+Una evaluación califica cada pregunta en los modos marcados:
+
+| Medida | Significado |
+|---|---|
+| context | proporción de anclas en el contexto enviado al modelo (el número principal de la celda) |
+| seeds | proporción de anclas entre las semillas |
+| cited | proporción de anclas que citó la respuesta |
+| words | proporción de palabras esperadas en la respuesta |
+
+"Retrieval only" (activado por defecto) detiene cada corrida al armar el
+contexto: no llama al modelo, así que es rápido y gratis, y deja fuera global y
+agéntico porque necesitan el modelo para recuperar. Las corridas de una
+evaluación no entran al historial; cada evaluación terminada guarda un reporte
+(los 10 más recientes por conjunto) y una entrada en el timeline. Los reportes
+apuntan a las preguntas por posición: editar, reordenar o quitar una pregunta
+los descarta; agregar preguntas al final los conserva. "Details" bajo la matriz
+lista, por pregunta y modo, las anclas y palabras que faltaron. Los conjuntos
+se guardan por base en `~/.ndstudio/lab_evals/`.
 
 ## MCP
 
@@ -177,7 +218,10 @@ actualizan el panel de esquema.
 
 Comandos (`:` dentro del laboratorio): `ask`, `model`, `modes`, `set`,
 `prep embed|fulltext|communities|reports`, `mcp`, `mcp serve [dirección]`,
-`mcp stop`, `history`, `status`, `consent`.
+`mcp stop`, `eval [list]`, `eval run <conjunto> [full]`, `eval show <conjunto>`,
+`eval add <conjunto>`, `history`, `status`, `consent`. `eval run` es solo
+recuperación salvo que se agregue `full`; al terminar muestra la matriz (Esc
+la cierra).
 
 `mcp serve` levanta un servidor MCP de solo lectura en loopback (por defecto
 `127.0.0.1:3738`) con un token nuevo, y muestra el comando para Claude Code.
