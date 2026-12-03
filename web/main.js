@@ -151,6 +151,7 @@ const els = {
   graphModeScope: document.getElementById("graphModeScope"),
   graphPane: document.getElementById("graphPane"),
   graphTypeFilter: document.getElementById("graphTypeFilter"),
+  graphShowLabNodes: document.getElementById("graphShowLabNodes"),
   graphSearchInput: document.getElementById("graphSearchInput"),
   graphSearchNextButton: document.getElementById("graphSearchNextButton"),
   graphSearchMeta: document.getElementById("graphSearchMeta"),
@@ -243,13 +244,41 @@ function saveUiPrefs() {
   }, 500);
 }
 
-// T1-3: Toast notification
-function showToast(message) {
+// T1-3: Toast notification. Errors stay until closed (or 10 s), and the
+// timer pauses while the pointer or focus is on the toast.
+const TOAST_ERROR = /\b(fail(ed|s)?|error|cannot|could not|not allowed|invalid|refused)\b/i;
+
+function showToast(message, kind = null) {
+  const isError = kind === "error" || (kind === null && TOAST_ERROR.test(String(message)));
   const toast = document.createElement("div");
-  toast.className = "toast";
-  toast.textContent = message;
+  toast.className = `toast${isError ? " toast-error" : ""}`;
+  toast.setAttribute("role", isError ? "alert" : "status");
+  const text = document.createElement("span");
+  text.textContent = message;
+  toast.appendChild(text);
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "toast-close";
+  close.setAttribute("aria-label", "Dismiss");
+  close.textContent = "×";
+  close.addEventListener("click", () => toast.remove());
+  toast.appendChild(close);
   els.toastContainer.appendChild(toast);
-  setTimeout(() => toast.remove(), 2000);
+  let remaining = isError ? 10000 : 3500;
+  let started = Date.now();
+  let timer = setTimeout(() => toast.remove(), remaining);
+  const pause = () => {
+    clearTimeout(timer);
+    remaining -= Date.now() - started;
+  };
+  const resume = () => {
+    started = Date.now();
+    timer = setTimeout(() => toast.remove(), Math.max(remaining, 1500));
+  };
+  toast.addEventListener("mouseenter", pause);
+  toast.addEventListener("mouseleave", resume);
+  toast.addEventListener("focusin", pause);
+  toast.addEventListener("focusout", resume);
 }
 
 // Modal helpers (showModal/closeModal) live in ui.js.

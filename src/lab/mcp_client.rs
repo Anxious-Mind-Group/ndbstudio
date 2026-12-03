@@ -281,8 +281,11 @@ async fn open_connection(spec: &McpServerSpec) -> Result<Connection> {
             for (key, value) in env {
                 cmd.env(key, value);
             }
-            let transport =
-                TokioChildProcess::new(cmd).with_context(|| format!("cannot start `{command}`"))?;
+            // The child's stderr would write over the TUI; drop it.
+            let (transport, _) = TokioChildProcess::builder(cmd)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .with_context(|| format!("cannot start `{command}`"))?;
             ().serve(transport)
                 .await
                 .map_err(|err| anyhow!("MCP handshake failed: {err}"))?

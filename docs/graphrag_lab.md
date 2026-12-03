@@ -1,6 +1,7 @@
-# Laboratorio GraphRAG (web)
+# Laboratorio GraphRAG (web y TUI)
 
-El laboratorio es una pestaña del workbench web para probar generación
+El laboratorio es una pestaña del workbench web, y una pantalla de la TUI
+(`:lab`), para probar generación
 aumentada con recuperación sobre la base abierta. Eliges un modelo, haces una
 pregunta, comparas estrategias de recuperación lado a lado y ves qué nodos le
 llegaron al modelo.
@@ -9,6 +10,7 @@ Va detrás de la feature `lab` de cargo, apagada por defecto:
 
 ```sh
 cargo run --features lab -- --web ruta/al/grafo.db
+cargo run --features lab -- ruta/al/grafo.db     # TUI; luego :lab
 ```
 
 Sin la feature, el binario no lleva cliente HTTP, ni MCP, ni rutas del
@@ -83,7 +85,38 @@ re-ejecutar como NQL.
 
 Los modelos de razonamiento (qwen3, deepseek-r1…) gastan tokens pensando antes
 de responder. Si una corrida dice que el modelo se detuvo en el límite de
-tokens, sube "max tokens".
+tokens, sube "max tokens". Por eso el modelo de chat por defecto evita los
+modelos con nombre de razonador.
+
+### Vectores guardados
+
+El motor no lista las etiquetas de embeddings, así que el laboratorio prueba
+una muestra de hasta 24 nodos con cada modelo de embeddings local (y con la
+etiqueta escrita en "Vector tag in the database"). Con eso:
+- si no elegiste un modelo de embeddings, se usa el que tiene vectores en la
+  base;
+- si eliges uno sin vectores, el laboratorio avisa que la búsqueda vectorial no
+  encontrará nada;
+- bajo los modos se dice cuáles van a fallar con los datos actuales (sin
+  vectores, sin índice full-text o sin reportes).
+
+Al comparar varios modos se hace una petición por modo: cada tarjeta se llena
+en cuanto termina la suya. **Cancel** corta la corrida en curso: el servidor la
+descarta y no queda en el historial. Las que ya terminaron se conservan.
+
+Con dos o más corridas, una tabla resume tiempo, llamadas, tokens, semillas,
+semillas compartidas, nodos de contexto y nodos citados. Las tarjetas alinean
+sus secciones y cada semilla se marca "in all" (la eligieron todos los modos)
+o "only here" (solo ese modo).
+
+Mientras la pestaña Lab está activa, el editor NQL y el panel de esquema se
+ocultan para dar todo el ancho a la comparación; "Show editor & schema" los
+devuelve.
+
+Los tipos que escribe el laboratorio (`Community`, `Report`, `IN_COMMUNITY`,
+`PARENT_OF`, `SUMMARIZES`) van aparte: en el esquema se agrupan bajo "GraphRAG
+artifacts", no aparecen en las consultas sugeridas y el grafo los oculta salvo
+que marques "Show lab nodes" o formen parte del contexto de una corrida.
 
 ## MCP
 
@@ -120,6 +153,36 @@ solo puede listarlos, conectarlos y desconectarlos; nunca agregar uno.
 
 Cuando marcas un servidor en el laboratorio, sus herramientas se ofrecen al
 modelo como `mcp__<servidor>__<herramienta>`.
+
+## TUI
+
+`:lab` abre el laboratorio a pantalla completa; `:lab <comando>` lo abre y
+ejecuta el comando. Usa el mismo servicio que la web: las mismas corridas
+guardadas, los mismos proveedores y el mismo `lab.json` de MCP. Las escrituras
+(embeddings, índices, comunidades, reportes) se anotan en el timeline y
+actualizan el panel de esquema.
+
+| Tecla | Acción |
+|---|---|
+| `i` o `/` | escribir la pregunta (Enter pregunta) |
+| `r` / Enter | preguntar con los modos marcados |
+| Tab | Question → Modes → Runs → Detail |
+| espacio | marcar o desmarcar un modo |
+| `m` / `e` | elegir el modelo de chat / embeddings |
+| `1`–`5`, `h`/`l` | Answer, Trace, Context, Seeds, Tools |
+| `g` | abrir el nodo elegido en el panel Graph |
+| `H` | corridas guardadas de esta base |
+| `?` | ayuda con todos los comandos |
+| `q` / Esc | volver al editor (el laboratorio conserva su estado) |
+
+Comandos (`:` dentro del laboratorio): `ask`, `model`, `modes`, `set`,
+`prep embed|fulltext|communities|reports`, `mcp`, `mcp serve [dirección]`,
+`mcp stop`, `history`, `status`, `consent`.
+
+`mcp serve` levanta un servidor MCP de solo lectura en loopback (por defecto
+`127.0.0.1:3738`) con un token nuevo, y muestra el comando para Claude Code.
+Antes de mandar algo a un modelo remoto, la TUI pide permiso una vez por
+sesión (y/n).
 
 ## Seguridad
 

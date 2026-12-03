@@ -78,32 +78,68 @@ function renderHistoryDropdown(filter = "") {
 }
 
 // Modal dialogs, shared by every script. `onClose` runs once when the dialog
-// closes (cancel button, Escape, backdrop click or closeModal()).
+// closes (cancel button, Escape, backdrop click or closeModal()). Focus stays
+// inside the dialog and returns to the control that opened it.
+const MODAL_FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 function showModal(html, onClose) {
-  closeModal();
+  const opener = els.modalContainer.firstChild ? els.modalContainer._returnFocus : document.activeElement;
+  closeModal({ restoreFocus: false });
   els.modalContainer.innerHTML = `<div class="modal-backdrop"><div class="modal-panel" role="dialog" aria-modal="true">${html}</div></div>`;
+  const panel = els.modalContainer.querySelector(".modal-panel");
+  const title = panel.querySelector("h1, h2, h3");
+  if (title) {
+    title.id = title.id || "modalTitle";
+    panel.setAttribute("aria-labelledby", title.id);
+  }
   els.modalContainer.querySelector(".modal-backdrop").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeModal();
   });
   els.modalContainer.querySelectorAll("[data-action='cancel']").forEach((button) => {
     button.addEventListener("click", () => closeModal());
   });
+  els.modalContainer._returnFocus = opener;
   if (onClose) els.modalContainer._onClose = onClose;
-  const focusTarget = els.modalContainer.querySelector("[autofocus], input, textarea, select, button");
+  const focusTarget = panel.querySelector("[autofocus]") || panel.querySelector(MODAL_FOCUSABLE);
   focusTarget?.focus();
 }
 
-function closeModal() {
+function closeModal(options = {}) {
   const onClose = els.modalContainer._onClose;
+  const returnFocus = els.modalContainer._returnFocus;
   delete els.modalContainer._onClose;
+  delete els.modalContainer._returnFocus;
   els.modalContainer.innerHTML = "";
   if (onClose) onClose();
+  if (options.restoreFocus !== false && returnFocus && document.contains(returnFocus)) returnFocus.focus();
 }
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && els.modalContainer?.firstChild) {
+  const panel = els.modalContainer?.querySelector(".modal-panel");
+  if (!panel) return;
+  if (e.key === "Escape") {
     e.preventDefault();
     closeModal();
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const items = [...panel.querySelectorAll(MODAL_FOCUSABLE)].filter((el) => el.offsetParent !== null);
+  if (!items.length) {
+    e.preventDefault();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!panel.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  } else if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
   }
 });
 
@@ -635,6 +671,8 @@ function renderWorkspaceTabs() {
     view.classList.toggle("is-active", isActive);
     button.setAttribute("aria-selected", String(isActive));
   });
+  const wideLab = active === "lab" && typeof labWideEnabled === "function" && labWideEnabled();
+  document.querySelector(".workspace-shell")?.classList.toggle("lab-wide", wideLab);
 }
 
 function renderSidebar() {
@@ -1321,37 +1359,60 @@ function renderStats(schema) {
   `;
 }
 
+// Node and edge types written by the GraphRAG lab (communities, reports).
+// Empty on builds without the lab, so nothing is set apart there.
+function labArtifactTypes() {
+  const status = typeof lab !== "undefined" && lab.available ? lab.status : null;
+  return { labels: new Set(status?.lab_labels || []), edges: new Set(status?.lab_edge_types || []) };
+}
+
+function splitLabArtifacts(schema) {
+  const { labels, edges } = labArtifactTypes();
+  return {
+    nodeTypes: (schema?.node_types || []).filter((t) => !labels.has(t.name)),
+    edgeTypes: (schema?.edge_types || []).filter((t) => !edges.has(t.name)),
+    labNodeTypes: (schema?.node_types || []).filter((t) => labels.has(t.name)),
+    labEdgeTypes: (schema?.edge_types || []).filter((t) => edges.has(t.name)),
+  };
+}
+
+function schemaTypeGroup(kind, type) {
+  const name = escapeHtml(type.name);
+  const query =
+    kind === "Node" ? `find n from (n:${name}) limit 25` : `find s, r, t from (s) -[r:${name}]-> (t) limit 25`;
+  return `
+      <article class="schema-group">
+        <h3 class="schema-type-link" data-schema-query="${query}">${kind}: ${name}</h3>
+        <p class="timeline-summary">${type.count} ${kind === "Node" ? "records" : "relations"}</p>
+        <ul>${type.properties.map((prop) => `<li>${escapeHtml(prop)}</li>`).join("") || '<li class="empty">No properties</li>'}</ul>
+      </article>
+    `;
+}
+
 function renderSchema(schema) {
   if (!schema) {
     els.schemaPane.innerHTML = `<p class="empty">Schema not loaded.</p>`;
     return;
   }
 
+  const { nodeTypes, edgeTypes, labNodeTypes, labEdgeTypes } = splitLabArtifacts(schema);
+  const labCount = labNodeTypes.length + labEdgeTypes.length;
   const groups = [];
   groups.push(`
     <article class="schema-group">
       <h3>${escapeHtml(schema.db_name)}</h3>
-      <p class="timeline-summary">${schema.node_types.length} node types · ${schema.edge_types.length} edge types</p>
+      <p class="timeline-summary">${nodeTypes.length} node types · ${edgeTypes.length} edge types${labCount ? ` · ${labCount} lab types` : ""}</p>
     </article>
   `);
-
-  for (const nodeType of schema.node_types) {
+  for (const nodeType of nodeTypes) groups.push(schemaTypeGroup("Node", nodeType));
+  for (const edgeType of edgeTypes) groups.push(schemaTypeGroup("Edge", edgeType));
+  if (labCount) {
     groups.push(`
-      <article class="schema-group">
-        <h3 class="schema-type-link" data-schema-query="find n from (n:${escapeHtml(nodeType.name)}) limit 25">Node: ${escapeHtml(nodeType.name)}</h3>
-        <p class="timeline-summary">${nodeType.count} records</p>
-        <ul>${nodeType.properties.map((prop) => `<li>${escapeHtml(prop)}</li>`).join("") || '<li class="empty">No properties</li>'}</ul>
-      </article>
-    `);
-  }
-
-  for (const edgeType of schema.edge_types) {
-    groups.push(`
-      <article class="schema-group">
-        <h3 class="schema-type-link" data-schema-query="find s, r, t from (s) -[r:${escapeHtml(edgeType.name)}]-> (t) limit 25">Edge: ${escapeHtml(edgeType.name)}</h3>
-        <p class="timeline-summary">${edgeType.count} relations</p>
-        <ul>${edgeType.properties.map((prop) => `<li>${escapeHtml(prop)}</li>`).join("") || '<li class="empty">No properties</li>'}</ul>
-      </article>
+      <details class="schema-artifacts">
+        <summary>GraphRAG artifacts <span class="lab-hint">(${labCount} types written by the lab)</span></summary>
+        ${labNodeTypes.map((t) => schemaTypeGroup("Node", t)).join("")}
+        ${labEdgeTypes.map((t) => schemaTypeGroup("Edge", t)).join("")}
+      </details>
     `);
   }
 
@@ -1373,11 +1434,9 @@ function buildSuggestedQueries(schema) {
   if (!schema) return [];
 
   const suggestions = [];
-  const topNodeTypes = [...(schema.node_types || [])]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 2);
-  const topEdgeType = [...(schema.edge_types || [])]
-    .sort((a, b) => b.count - a.count)[0];
+  const { nodeTypes, edgeTypes } = splitLabArtifacts(schema);
+  const topNodeTypes = [...nodeTypes].sort((a, b) => b.count - a.count).slice(0, 2);
+  const topEdgeType = [...edgeTypes].sort((a, b) => b.count - a.count)[0];
 
   if (topNodeTypes[0]) {
     suggestions.push({
@@ -1891,6 +1950,26 @@ function applyGraphTypeFilter(subgraph) {
   return { ...subgraph, nodes, edges, focus_node_id: focusNodeId };
 }
 
+// Community and report nodes stay out of the graph unless asked for, or
+// unless they are part of the lab run context being shown.
+function applyLabArtifactFilter(subgraph) {
+  const { labels, edges } = labArtifactTypes();
+  const toggle = els.graphShowLabNodes;
+  if (toggle) toggle.closest("label").hidden = labels.size === 0;
+  if (!subgraph || !labels.size || state.uiPrefs.graphShowLabNodes) return subgraph;
+  const inContext = new Set(state.labGraphHint?.node_ids || []);
+  const nodes = (subgraph.nodes || []).filter(
+    (node) => !labels.has(node.entity_type || node.label) || inContext.has(node.id),
+  );
+  if (nodes.length === (subgraph.nodes || []).length) return subgraph;
+  const ids = new Set(nodes.map((node) => node.id));
+  const kept = (subgraph.edges || []).filter(
+    (edge) => ids.has(edge.source) && ids.has(edge.target) && (!edges.has(edge.edge_type) || inContext.size > 0),
+  );
+  const focus = ids.has(subgraph.focus_node_id) ? subgraph.focus_node_id : nodes[0]?.id || null;
+  return { ...subgraph, nodes, edges: kept, focus_node_id: focus };
+}
+
 function renderGraphPane() {
   refreshGraphDirtyState();
   if (typeof teardownGraph === 'function') teardownGraph();
@@ -1898,7 +1977,7 @@ function renderGraphPane() {
   const unfilteredSubgraph = currentGraphData();
   renderGraphModeBanner(unfilteredSubgraph);
   renderGraphTypeFilterOptions(unfilteredSubgraph);
-  let subgraph = applyGraphTypeFilter(unfilteredSubgraph);
+  let subgraph = applyLabArtifactFilter(applyGraphTypeFilter(unfilteredSubgraph));
 
   // Filter hidden nodes
   if (subgraph && state.graphHiddenNodes.size > 0) {

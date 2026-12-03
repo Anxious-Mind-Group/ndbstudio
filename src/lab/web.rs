@@ -9,9 +9,7 @@
 //! - `/mcp` needs the bearer token; rmcp also checks `Host`.
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use anyhow::anyhow;
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
@@ -29,30 +27,19 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use super::communities::{self, BuildOptions};
-use super::ingest::{self, EmbedRequest};
-use super::mcp_client::{self, McpHub};
+use super::ingest::EmbedRequest;
 use super::mcp_server::{self, LabMcpServer};
-use super::providers::{ProviderClient, ProviderConfig};
-use super::rag::{self, RagMode, RagParams, RagRun, RunInputs, RunSettings};
-use super::runs::RunStore;
-use super::tools::{GraphTools, LAB_EDGE_TYPES, LAB_LABELS, QueryEmbedder};
-use crate::session::ChangeKind;
+use super::rag::{self, RagMode, RagParams, RagRun, RunSettings};
+use super::service::{LabError, LabEvent, LabService};
+use super::tools::GraphTools;
 use crate::workbench::WorkbenchState;
 
 type WebError = (StatusCode, Json<Value>);
-/// Labels and edge types a lab action touched, for the impact view.
-type Touched = (Vec<String>, Vec<String>);
-
-fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
-}
 
 #[derive(Clone)]
 struct LabState {
     workbench: Arc<RwLock<WorkbenchState>>,
-    providers: Arc<Vec<ProviderConfig>>,
-    hub: Arc<McpHub>,
-    runs: Arc<RunStore>,
+    service: LabService,
     mcp_token: Arc<String>,
     mcp_url: Arc<String>,
 }
@@ -62,17 +49,15 @@ pub async fn router(
     workbench: Arc<RwLock<WorkbenchState>>,
     bind_addr: &str,
 ) -> anyhow::Result<Router> {
-    let hub = McpHub::new(mcp_client::default_config_path()?);
-    if let Err(err) = hub.reload().await {
-        eprintln!("lab: {err:#}");
+    let (service, warnings) = LabService::load().await?;
+    for warning in warnings {
+        eprintln!("{warning}");
     }
     let token = mcp_server::resolve_token();
     let mcp_url = format!("http://{bind_addr}/mcp");
     let state = LabState {
         workbench: workbench.clone(),
-        providers: Arc::new(ProviderConfig::from_env()),
-        hub,
-        runs: Arc::new(RunStore::new(RunStore::default_dir()?)),
+        service,
         mcp_token: Arc::new(token.clone()),
         mcp_url: Arc::new(mcp_url.clone()),
     };
@@ -208,27 +193,21 @@ fn internal(err: anyhow::Error) -> WebError {
     )
 }
 
-fn consent_required(what: &str) -> WebError {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({
-            "error": format!("{what} sends data off this machine; confirm it in the Lab first"),
-            "code": "remote_consent_required",
-        })),
-    )
+fn lab_error(err: LabError) -> WebError {
+    match err {
+        LabError::BadRequest(message) => bad_request(message),
+        LabError::ConsentRequired(what) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("{what} sends data off this machine; confirm it in the Lab first"),
+                "code": "remote_consent_required",
+            })),
+        ),
+        LabError::Internal(err) => internal(err),
+    }
 }
 
 impl LabState {
-    fn provider(&self, id: &str) -> Result<ProviderClient, WebError> {
-        let config = self
-            .providers
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()
-            .ok_or_else(|| bad_request(format!("unknown or unconfigured provider `{id}`")))?;
-        ProviderClient::new(config).map_err(internal)
-    }
-
     async fn graph(&self) -> Result<(nopaldb::Graph, String), WebError> {
         let workbench = self.workbench.read().await;
         let graph = workbench
@@ -237,64 +216,67 @@ impl LabState {
         Ok((graph, workbench.current_db_path().to_string()))
     }
 
-    fn embedder(&self, settings: &RunSettings) -> Result<Option<QueryEmbedder>, WebError> {
-        match (&settings.embed_provider, &settings.embed_model) {
-            (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
-                Ok(Some(QueryEmbedder {
-                    client: self.provider(provider)?,
-                    provider_model: model.clone(),
-                    db_model: settings
-                        .db_embedding_model
-                        .clone()
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or_else(|| model.clone()),
-                }))
-            }
-            _ => Ok(None),
-        }
-    }
-
     /// Records a lab action in the session timeline and refreshes the
     /// schema after writes, as `run_query` does.
-    async fn record(
-        &self,
-        label: String,
-        summary: String,
-        change: ChangeKind,
-        touched: Touched,
-        rows: usize,
-        ms: f64,
-    ) {
+    async fn record(&self, event: LabEvent) {
         let mut workbench = self.workbench.write().await;
         workbench
-            .record_lab_event(&label, &summary, change, touched.0, touched.1, rows, ms)
+            .record_lab_event(
+                &event.label,
+                &event.summary,
+                event.change,
+                event.labels,
+                event.edge_types,
+                event.rows,
+                event.ms,
+            )
             .await;
     }
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────
 
-async fn status(State(state): State<LabState>) -> Result<Json<Value>, WebError> {
-    let (db_open, fulltext, labels) = match state.graph().await {
+#[derive(Debug, Deserialize)]
+struct StatusQuery {
+    /// A custom vector tag to probe besides the local embedding models.
+    tag: Option<String>,
+}
+
+async fn status(
+    State(state): State<LabState>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<Value>, WebError> {
+    let extra: Vec<String> = query.tag.into_iter().filter(|t| !t.is_empty()).collect();
+    let (db_open, fulltext, labels, vector_tags) = match state.graph().await {
         Ok((graph, _)) => {
             let tools = GraphTools {
                 graph: graph.clone(),
                 embedder: None,
             };
             let schema = graph.get_schema().await.map_err(|e| internal(e.into()))?;
-            (true, tools.has_fulltext_index().await, schema.node_labels)
+            let tags = state.service.stored_vector_tags(&graph, &extra).await;
+            (
+                true,
+                tools.has_fulltext_index().await,
+                schema.node_labels,
+                tags,
+            )
         }
-        Err(_) => (false, false, Vec::new()),
+        Err(_) => (false, false, Vec::new(), Vec::new()),
     };
     Ok(Json(json!({
-        "providers": *state.providers,
+        "providers": *state.service.providers,
         "db_open": db_open,
         "fulltext_index": fulltext,
         "labels": labels,
+        "vector_tags": vector_tags,
+        // Node and edge types the lab writes; the workbench keeps them apart.
+        "lab_labels": super::tools::LAB_LABELS,
+        "lab_edge_types": super::tools::LAB_EDGE_TYPES,
         "mcp": {
             "url": *state.mcp_url,
             "token": *state.mcp_token,
-            "config_path": state.hub.config_path().display().to_string(),
+            "config_path": state.service.hub.config_path().display().to_string(),
         },
     })))
 }
@@ -303,7 +285,7 @@ async fn models(
     State(state): State<LabState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, WebError> {
-    let client = state.provider(&id)?;
+    let client = state.service.provider(&id).map_err(lab_error)?;
     let models = client.list_models().await.map_err(internal)?;
     let config = client.config();
     let annotated: Vec<Value> = models
@@ -335,31 +317,6 @@ struct CompareRequest {
     allow_remote: bool,
 }
 
-async fn prepare(
-    state: &LabState,
-    settings: &RunSettings,
-    params: &RagParams,
-    mode: RagMode,
-    allow_remote: bool,
-) -> Result<(ProviderClient, Option<QueryEmbedder>, bool), WebError> {
-    let chat = state.provider(&settings.chat_provider)?;
-    let embedder = state.embedder(settings)?;
-    let mut remote = chat.config().is_remote_model(&settings.chat_model);
-    if let Some(embedder) = &embedder {
-        remote |= embedder
-            .client
-            .config()
-            .is_remote_model(&embedder.provider_model);
-    }
-    if mode == RagMode::Agentic {
-        remote |= state.hub.any_remote(&params.mcp_servers).await;
-    }
-    if remote && !allow_remote {
-        return Err(consent_required("this run"));
-    }
-    Ok((chat, embedder, remote))
-}
-
 async fn execute_run(
     state: &LabState,
     question: &str,
@@ -368,47 +325,21 @@ async fn execute_run(
     params: &RagParams,
     allow_remote: bool,
 ) -> Result<RagRun, WebError> {
-    if question.trim().is_empty() {
-        return Err(bad_request("the question is empty"));
-    }
-    let (chat, embedder, remote) = prepare(state, settings, params, mode, allow_remote).await?;
     let (graph, db_path) = state.graph().await?;
-    let run = rag::run(RunInputs {
-        graph,
-        db_path,
-        question: question.to_string(),
-        mode,
-        settings: settings.clone(),
-        params: params.clone(),
-        chat,
-        embedder,
-        remote,
-        mcp: Some(&state.hub),
-    })
-    .await;
-    if let Err(err) = state.runs.append(&run) {
-        eprintln!("lab: could not store run {}: {err:#}", run.id);
-    }
-    let summary = match &run.error {
-        Some(err) => format!("lab run failed: {err}"),
-        None => format!(
-            "{} · {} model calls · {} in / {} out tokens",
-            run.mode.label(),
-            run.llm_calls,
-            run.usage.input_tokens,
-            run.usage.output_tokens
-        ),
-    };
-    state
-        .record(
-            rag::timeline_label(&run),
-            summary,
-            ChangeKind::Read,
-            (Vec::new(), Vec::new()),
-            run.context_node_ids.len(),
-            run.total_ms,
+    let (run, event) = state
+        .service
+        .execute_run(
+            graph,
+            db_path,
+            question,
+            mode,
+            settings,
+            params,
+            allow_remote,
         )
-        .await;
+        .await
+        .map_err(lab_error)?;
+    state.record(event).await;
     Ok(run)
 }
 
@@ -436,16 +367,16 @@ async fn compare(
         return Err(bad_request("pick between 1 and 7 modes"));
     }
     // Check consent for every mode before spending any call.
-    for mode in &request.modes {
-        prepare(
-            &state,
+    state
+        .service
+        .check_consent(
             &request.settings,
             &request.params,
-            *mode,
+            &request.modes,
             request.allow_remote,
         )
-        .await?;
-    }
+        .await
+        .map_err(lab_error)?;
     let mut runs = Vec::new();
     for mode in &request.modes {
         runs.push(
@@ -474,6 +405,7 @@ async fn list_runs(
 ) -> Result<Json<Value>, WebError> {
     let (_, db_path) = state.graph().await?;
     let runs: Vec<Value> = state
+        .service
         .runs
         .list(&db_path, query.limit.unwrap_or(50).min(200))
         .iter()
@@ -487,40 +419,30 @@ async fn get_run(
     Path(id): Path<String>,
 ) -> Result<Json<RagRun>, WebError> {
     let (_, db_path) = state.graph().await?;
-    state.runs.get(&db_path, &id).map(Json).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "run not found"})),
-        )
-    })
+    state
+        .service
+        .runs
+        .get(&db_path, &id)
+        .map(Json)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "run not found"})),
+            )
+        })
 }
 
 async fn embed(
     State(state): State<LabState>,
     Json(request): Json<EmbedRequest>,
 ) -> Result<Json<Value>, WebError> {
-    let client = state.provider(&request.provider)?;
-    if client.config().is_remote_model(&request.model) && !request.allow_remote {
-        return Err(consent_required("embedding with this provider"));
-    }
     let (graph, _) = state.graph().await?;
-    let started = Instant::now();
-    let outcome = ingest::embed_label(&graph, &client, &request)
+    let (outcome, event) = state
+        .service
+        .embed(&graph, &request)
         .await
-        .map_err(internal)?;
-    state
-        .record(
-            format!("lab: embed {} with {}", request.label, outcome.db_model),
-            format!(
-                "{} nodes embedded, {} already had vectors",
-                outcome.embedded, outcome.skipped_existing
-            ),
-            ChangeKind::DataWrite,
-            (vec![request.label.clone()], Vec::new()),
-            outcome.embedded,
-            started.elapsed().as_secs_f64() * 1000.0,
-        )
-        .await;
+        .map_err(lab_error)?;
+    state.record(event).await;
     Ok(Json(json!(outcome)))
 }
 
@@ -530,44 +452,17 @@ struct FulltextRequest {
     property: String,
 }
 
-fn valid_identifier(raw: &str) -> bool {
-    !raw.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 async fn fulltext(
     State(state): State<LabState>,
     Json(request): Json<FulltextRequest>,
 ) -> Result<Json<Value>, WebError> {
-    if !valid_identifier(&request.label) || !valid_identifier(&request.property) {
-        return Err(bad_request("label and property must be plain identifiers"));
-    }
     let (graph, _) = state.graph().await?;
-    let statement = format!(
-        "create index on {}({}) type fulltext",
-        request.label, request.property
-    );
-    let started = Instant::now();
-    let result = graph.execute_statement(&statement).await.map_err(|err| {
-        let message = err.to_string();
-        if message.contains("already exists") {
-            bad_request(format!(
-                "{message}. The engine names indexes `<Label>_<property>`, so a full-text index cannot sit on a property \
-                 that already has a hash or btree index; pick another property or drop the existing index"
-            ))
-        } else {
-            internal(anyhow!(message))
-        }
-    })?;
-    state
-        .record(
-            statement.clone(),
-            format!("{result:?}"),
-            ChangeKind::SchemaWrite,
-            (vec![request.label.clone()], Vec::new()),
-            0,
-            started.elapsed().as_secs_f64() * 1000.0,
-        )
-        .await;
+    let (statement, event) = state
+        .service
+        .fulltext(&graph, &request.label, &request.property)
+        .await
+        .map_err(lab_error)?;
+    state.record(event).await;
     Ok(Json(json!({"ok": true, "statement": statement})))
 }
 
@@ -589,22 +484,12 @@ async fn communities_build(
     Json(options): Json<BuildOptions>,
 ) -> Result<Json<Value>, WebError> {
     let (graph, _) = state.graph().await?;
-    let outcome = communities::build(&graph, &options)
+    let (outcome, event) = state
+        .service
+        .build_communities(&graph, &options)
         .await
-        .map_err(internal)?;
-    state
-        .record(
-            "lab: build communities".into(),
-            format!(
-                "{} communities in {} levels",
-                outcome.communities, outcome.levels
-            ),
-            ChangeKind::DataWrite,
-            (strings(&LAB_LABELS), strings(&LAB_EDGE_TYPES)),
-            outcome.communities,
-            outcome.duration_ms,
-        )
-        .await;
+        .map_err(lab_error)?;
+    state.record(event).await;
     Ok(Json(json!(outcome)))
 }
 
@@ -627,50 +512,31 @@ async fn communities_reports(
     State(state): State<LabState>,
     Json(request): Json<ReportsRequest>,
 ) -> Result<Json<Value>, WebError> {
-    let (chat, embedder, _) = prepare(
-        &state,
-        &request.settings,
-        &RagParams::default(),
-        RagMode::Global,
-        request.allow_remote,
-    )
-    .await?;
     let (graph, _) = state.graph().await?;
-    let outcome = communities::write_reports(
-        &graph,
-        &chat,
-        &request.settings.chat_model,
-        request.level,
-        request.limit.clamp(1, 100),
-        embedder.as_ref(),
-    )
-    .await
-    .map_err(internal)?;
-    state
-        .record(
-            "lab: write community reports".into(),
-            format!(
-                "{} reports written, {} remaining",
-                outcome.written, outcome.remaining
-            ),
-            ChangeKind::DataWrite,
-            (strings(&LAB_LABELS), strings(&LAB_EDGE_TYPES)),
-            outcome.written,
-            outcome.duration_ms,
+    let (outcome, event) = state
+        .service
+        .write_reports(
+            &graph,
+            &request.settings,
+            request.level,
+            request.limit,
+            request.allow_remote,
         )
-        .await;
+        .await
+        .map_err(lab_error)?;
+    state.record(event).await;
     Ok(Json(json!(outcome)))
 }
 
 async fn mcp_servers(State(state): State<LabState>) -> Json<Value> {
     Json(json!({
-        "config_path": state.hub.config_path().display().to_string(),
-        "servers": state.hub.statuses().await,
+        "config_path": state.service.hub.config_path().display().to_string(),
+        "servers": state.service.hub.statuses().await,
     }))
 }
 
 async fn mcp_reload(State(state): State<LabState>) -> Result<Json<Value>, WebError> {
-    state.hub.reload().await.map_err(internal)?;
+    state.service.hub.reload().await.map_err(internal)?;
     Ok(mcp_servers(State(state)).await)
 }
 
@@ -678,7 +544,7 @@ async fn mcp_connect(
     State(state): State<LabState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, WebError> {
-    state.hub.connect(&name).await.map_err(internal)?;
+    state.service.hub.connect(&name).await.map_err(internal)?;
     Ok(mcp_servers(State(state)).await)
 }
 
@@ -686,7 +552,12 @@ async fn mcp_disconnect(
     State(state): State<LabState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, WebError> {
-    state.hub.disconnect(&name).await.map_err(internal)?;
+    state
+        .service
+        .hub
+        .disconnect(&name)
+        .await
+        .map_err(internal)?;
     Ok(mcp_servers(State(state)).await)
 }
 
@@ -714,13 +585,5 @@ mod tests {
             Some("http://localhost:3737"),
             "127.0.0.1:3737"
         ));
-    }
-
-    #[test]
-    fn identifiers_for_index_creation() {
-        assert!(valid_identifier("Family"));
-        assert!(valid_identifier("full_name"));
-        assert!(!valid_identifier("x) type hash; drop index on Y(z"));
-        assert!(!valid_identifier(""));
     }
 }

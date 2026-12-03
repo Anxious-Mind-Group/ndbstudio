@@ -237,7 +237,8 @@ See `src/config/keybindings.rs` (coming soon)
 
 ## GraphRAG lab 🧪
 
-Build with `--features lab` to get a **Lab** tab in the web workbench: connect
+Build with `--features lab` to get a **Lab** tab in the web workbench (and
+`:lab` in the TUI): connect
 Ollama, Anthropic, OpenAI or any OpenAI-compatible endpoint, embed nodes, build
 community reports and compare retrieval strategies (vector, text, hybrid, BFS
 and PPR expansion, global, agentic) on the open database. The same server
@@ -247,6 +248,7 @@ exposes the database to MCP clients at `/mcp`. See
 
 ```sh
 cargo run --features lab -- --web path/to/graph.db
+cargo run --features lab -- path/to/graph.db   # TUI, then :lab
 ```
 
 ## Engine compatibility

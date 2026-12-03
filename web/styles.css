@@ -1192,7 +1192,7 @@ th.sort-desc::after { content: "\25BC"; }
   font-family: var(--mono);
   font-size: 0.84rem;
   box-shadow: 0 8px 24px rgba(13, 23, 50, 0.2);
-  animation: toast-in 200ms ease, toast-out 200ms ease 1.6s forwards;
+  animation: toast-in 200ms ease;
   pointer-events: auto;
 }
 
@@ -2121,4 +2121,140 @@ th.sort-desc::after { content: "\25BC"; }
 .lab-history-q { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lab-mcp-list { display: flex; flex-direction: column; gap: 6px; }
 .lab-mcp-server { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-@media (max-width: 1100px) { .lab-grid { grid-template-columns: 1fr; } .lab-compare { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .lab-grid { grid-template-columns: 1fr; } }
+
+/* ── Usability and accessibility review (2026-12) ─────────────────────────
+   New tokens instead of changing --accent/--alert/--line-strong, which are
+   also used for fills and decoration. Ratios: WCAG 2.1 relative luminance. */
+:root {
+  --accent-ink: #0a6e62;   /* text on accent-soft: 5.5:1 */
+  --alert-ink: #b4441a;    /* error text on white: 5.5:1 */
+  --focus-ring: #0b7d6f;   /* 5.0:1 on white, 4.5:1 on --bg */
+  --field-border: #7d8f99; /* 3.2:1 on white */
+}
+
+[data-theme="dark"] {
+  --accent-ink: #5fe0c0;
+  --alert-ink: #ff8a5c;
+  --focus-ring: #19c89c;
+  --field-border: #6f7c9e;
+  --muted: #9ba5bb;        /* 4.9:1 even on selected rows (#2d3548) */
+}
+
+:focus-visible,
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+.query-tab:focus-visible,
+.ghost-button:focus-visible,
+.graph-card:focus-visible,
+.timeline-entry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.path-input,
+.graph-search,
+select,
+textarea,
+input:not([type="checkbox"]):not([type="radio"]) {
+  border-color: var(--field-border);
+}
+
+/* Active tabs: colour plus an underline, so state does not rely on colour alone. */
+.ghost-button.is-active,
+[data-theme="dark"] .ghost-button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent-ink);
+  box-shadow: inset 0 -2px 0 var(--accent-ink);
+  font-weight: 600;
+}
+
+/* The dark theme paints every <button> as a primary button; reset the lab's
+   text-like buttons. */
+[data-theme="dark"] .lab-history-item { background: none; color: var(--ink); }
+[data-theme="dark"] .lab-history-item:hover { background: var(--surface-soft); }
+[data-theme="dark"] .lab-cite,
+[data-theme="dark"] .lab-node { background: var(--accent-soft); color: var(--ink); border-color: var(--accent); }
+[data-theme="dark"] .toast-close { background: none; color: inherit; }
+
+.timeline-pin,
+.impact-score,
+.lab-error,
+.lab-warn { color: var(--alert-ink); }
+
+#labRunStatus[data-state="error"] { color: var(--alert-ink); font-weight: 600; }
+#labRunStatus[data-state="ok"] { color: var(--accent-ink); }
+.badge-alert { background: var(--alert-soft); color: var(--alert-ink); border-color: var(--alert-ink); }
+.lab-run-failed { border-color: var(--alert-ink); box-shadow: inset 3px 0 0 var(--alert-ink); }
+.lab-run-pending { opacity: 0.7; }
+.lab-history-error .lab-history-q { color: var(--alert-ink); }
+.lab-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.lab-fieldset legend { padding: 0; }
+.lab-card code,
+.lab-pre { overflow-wrap: anywhere; }
+
+/* The question comes first; settings are the narrow side column. */
+.lab-grid { grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); }
+
+.toast { display: flex; gap: 10px; align-items: flex-start; }
+.toast-error { background: #7a2a10; color: #fff; }
+[data-theme="dark"] .toast-error { background: var(--alert-ink); color: #0f1219; }
+.toast-close {
+  background: none;
+  border: 0;
+  color: inherit;
+  padding: 0 2px;
+  font-size: 1.1em;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* Narrow windows: the schema sidebar goes after the workspace, not above it. */
+@media (max-width: 1180px) {
+  .panel-sidebar { order: 1; }
+}
+@media (max-width: 1100px) {
+  .lab-grid { grid-template-columns: 1fr; }
+}
+
+
+/* oneDark paints line numbers at 3.9:1; use the muted token instead. */
+[data-theme="dark"] .cm-editor .cm-gutters { color: var(--muted); }
+
+/* UX-16: the lab takes the whole width while its tab is active. */
+.workspace-shell.lab-wide { grid-template-columns: minmax(0, 1fr); }
+.workspace-shell.lab-wide .panel-editor,
+.workspace-shell.lab-wide #schemaSidebar { display: none; }
+
+/* UX-17: aligned comparison. Cards share the rows of one grid. */
+.lab-compare {
+  grid-template-columns: repeat(var(--lab-cols, 1), minmax(300px, 1fr));
+  grid-template-rows: repeat(6, auto);
+  row-gap: 0;
+  overflow-x: auto;
+}
+.lab-compare > .lab-run {
+  display: grid;
+  grid-row: span 6;
+  grid-template-rows: subgrid;
+  row-gap: 8px;
+  align-content: start;
+}
+.lab-compare > .lab-run > * { min-width: 0; }
+.lab-summary { margin-bottom: 12px; overflow-x: auto; }
+.lab-summary-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.lab-summary-table caption { text-align: left; }
+.lab-summary-table th,
+.lab-summary-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.lab-summary-table td { font-family: var(--mono); }
+.lab-seed-mark { font-size: 0.72em; border-radius: 6px; padding: 0 4px; border: 1px solid; }
+.lab-seed-all { color: var(--accent-ink); border-color: var(--accent-ink); }
+.lab-seed-only { color: var(--muted); border-color: var(--line-strong); border-style: dashed; }
+
+/* UX-19: GraphRAG artifacts kept apart in the schema sidebar. */
+.schema-artifacts { border-top: 1px dashed var(--line-strong); padding-top: 8px; }
+.schema-artifacts > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+

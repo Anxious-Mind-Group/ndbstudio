@@ -133,6 +133,34 @@ impl ProviderConfig {
     }
 }
 
+/// Model names that are embedding models in the usual catalogues.
+pub fn looks_like_embedder(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    ["embed", "bge", "e5-", "minilm", "nomic", "gte-"]
+        .iter()
+        .any(|needle| m.contains(needle))
+}
+
+/// Models that think before answering and can spend the whole token budget
+/// on it; a poor default for a first run.
+pub fn looks_like_reasoner(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    [
+        "deepseek-r1",
+        "qwq",
+        "reasoning",
+        "magistral",
+        "gpt-oss",
+        "-r1",
+        "o1-",
+        "o3-",
+        "o4-",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+        || (m.starts_with("qwen3") && !m.starts_with("qwen3-vl") && !m.contains("instruct"))
+}
+
 pub fn is_ollama_cloud_model(model: &str) -> bool {
     let tag = model.rsplit(':').next().unwrap_or("");
     tag == "cloud" || tag.ends_with("-cloud")
@@ -753,6 +781,37 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn model_name_heuristics() {
+        for m in [
+            "bge-m3:latest",
+            "nomic-embed-text",
+            "text-embedding-3-small",
+            "all-MiniLM-L6",
+        ] {
+            assert!(looks_like_embedder(m), "{m}");
+        }
+        for m in [
+            "deepseek-r1:8b",
+            "qwq:32b",
+            "qwen3:30b-a3b",
+            "gpt-oss:20b",
+            "o3-mini",
+        ] {
+            assert!(looks_like_reasoner(m), "{m}");
+        }
+        for m in [
+            "mistral:instruct",
+            "gemma3:12b-it-qat",
+            "qwen3-vl:8b",
+            "qwen3-30b-a3b-instruct",
+            "llama3.1:8b",
+        ] {
+            assert!(!looks_like_reasoner(m), "{m}");
+            assert!(!looks_like_embedder(m), "{m}");
+        }
     }
 
     #[test]
