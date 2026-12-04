@@ -12,6 +12,7 @@ use nopaldb::Graph;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::Stop;
 use super::communities::{self, BuildOptions};
 use super::ingest::{self, EmbedRequest};
 use super::providers::{ChatRequest, Message, ProviderClient, ProviderConfig, ProviderKind};
@@ -74,6 +75,10 @@ async fn mock_chat(Json(body): Json<Value>) -> axum::response::Response {
             .into_response();
     }
     let stream = stream && body["model"] != "mock-ignores-stream";
+    // A model that takes long enough to close the project meanwhile.
+    if body["model"] == "mock-slow" {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
     let reply = mock_reply(body);
     if !stream {
         return Json(reply).into_response();
@@ -248,6 +253,7 @@ async fn local_modes_ingest_search_expand_and_cite() {
             only_missing: true,
             allow_remote: false,
         },
+        &Stop::never(),
     )
     .await
     .unwrap();
@@ -371,9 +377,10 @@ async fn communities_reports_and_global_answer() {
     let status = communities::status(&graph).await.unwrap();
     assert_eq!(status.missing, built.communities);
 
-    let written = communities::write_reports(&graph, &chat, "mock-chat", None, 100, None)
-        .await
-        .unwrap();
+    let written =
+        communities::write_reports(&graph, &chat, "mock-chat", None, 100, None, &Stop::never())
+            .await
+            .unwrap();
     assert!(written.failed.is_empty(), "{:?}", written.failed);
     assert_eq!(written.written, built.communities);
     assert_eq!(communities::status(&graph).await.unwrap().missing, 0);
@@ -684,6 +691,7 @@ async fn retrieval_skips_community_and_report_nodes() {
             only_missing: true,
             allow_remote: false,
         },
+        &Stop::never(),
     )
     .await
     .unwrap();
@@ -702,10 +710,17 @@ async fn retrieval_skips_community_and_report_nodes() {
     .await
     .unwrap();
     // Reports get vectors under the same model tag as the families.
-    let written =
-        communities::write_reports(&graph, &chat, "mock-chat", None, 100, Some(&embedder))
-            .await
-            .unwrap();
+    let written = communities::write_reports(
+        &graph,
+        &chat,
+        "mock-chat",
+        None,
+        100,
+        Some(&embedder),
+        &Stop::never(),
+    )
+    .await
+    .unwrap();
     assert!(written.written > 0);
 
     for mode in [RagMode::Vector, RagMode::HybridBfs, RagMode::HybridPpr] {
@@ -803,6 +818,7 @@ async fn stored_vector_tags_follow_what_was_embedded() {
             only_missing: true,
             allow_remote: false,
         },
+        &Stop::never(),
     )
     .await
     .unwrap();
@@ -1313,4 +1329,129 @@ async fn tui_lab_serves_the_database_over_mcp() {
     assert!(tools.iter().any(|t| t.name == "nql_query"));
     client.cancel().await.unwrap();
     assert_eq!(screen.command("mcp stop"), "MCP server stopped");
+}
+
+/// Waits until the mock model got more than `before` requests, then closes
+/// the project in the workbench.
+async fn close_once_the_model_is_called(
+    workbench: &Arc<tokio::sync::RwLock<crate::workbench::WorkbenchState>>,
+    calls: &AtomicUsize,
+    before: usize,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) <= before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the model was never called"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    workbench.write().await.close_project().unwrap();
+}
+
+#[tokio::test]
+async fn closing_the_project_drops_lab_runs_and_frees_the_database() {
+    use crate::workbench::WorkbenchState;
+
+    let (base, calls) = mock_server().await;
+    let (dir, graph) = florentine().await;
+    let runs_dir = tempfile::tempdir().unwrap();
+    let service = tui_service(&base, runs_dir.path(), false);
+    let runs = service.runs.clone();
+    let db_path = dir.path().to_string_lossy().to_string();
+    let workbench = Arc::new(tokio::sync::RwLock::new(
+        WorkbenchState::with_graph_for_tests(&db_path, graph),
+    ));
+    let app = super::web::api_for_tests(workbench.clone(), service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let body = json!({
+        "question": "Who are the Medici?",
+        "mode": "agentic",
+        "settings": {"chat_provider": "ollama", "chat_model": "mock-slow"},
+    });
+
+    // A plain run: the reply comes when the project is closed, not when the
+    // model answers 30 s later.
+    let started = std::time::Instant::now();
+    let before = calls.load(Ordering::SeqCst);
+    let request = http
+        .post(format!("http://{addr}/api/lab/run"))
+        .json(&body)
+        .send();
+    let (response, ()) = tokio::join!(
+        request,
+        close_once_the_model_is_called(&workbench, &calls, before)
+    );
+    let response = response.unwrap();
+    assert_eq!(response.status(), 409);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "project_closed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // The run dropped its graph handle: the database opens again at once.
+    let graph = Graph::open(dir.path()).await.unwrap();
+    *workbench.write().await = WorkbenchState::with_graph_for_tests(&db_path, graph);
+
+    // A streamed run ends with an `error` event and no `done`.
+    let before = calls.load(Ordering::SeqCst);
+    let request = async {
+        http.post(format!("http://{addr}/api/lab/run/stream"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    let (events, ()) = tokio::join!(
+        request,
+        close_once_the_model_is_called(&workbench, &calls, before)
+    );
+    assert!(events.contains("event: error"), "{events}");
+    assert!(events.contains("the project was closed"), "{events}");
+    assert!(!events.contains("event: done"), "{events}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    Graph::open(dir.path()).await.unwrap();
+
+    assert!(runs.list(&db_path, 10).is_empty());
+}
+
+#[tokio::test]
+async fn embedding_stops_between_batches_once_the_project_is_closed() {
+    let (base, _) = mock_server().await;
+    let (dir, graph) = florentine().await;
+    let mut workbench = crate::workbench::WorkbenchState::with_graph_for_tests(
+        &dir.path().to_string_lossy(),
+        graph.clone(),
+    );
+    let guard = workbench.project_guard();
+    assert!(!Stop::on_close(guard.clone()).requested());
+    workbench.close_project().unwrap();
+    assert!(Stop::on_close(guard.clone()).requested());
+    // A guard taken after the close is for the next project, not closed.
+    assert!(!workbench.project_guard().is_closed());
+
+    let outcome = ingest::embed_label(
+        &graph,
+        &client(&base),
+        &EmbedRequest {
+            label: "Family".into(),
+            properties: Vec::new(),
+            provider: "ollama".into(),
+            model: "mock-embed".into(),
+            db_model: None,
+            batch_size: 4,
+            limit: 1000,
+            only_missing: true,
+            allow_remote: false,
+        },
+        &Stop::on_close(guard),
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped);
+    assert_eq!(outcome.embedded, 0);
 }

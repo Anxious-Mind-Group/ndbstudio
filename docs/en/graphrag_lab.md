@@ -223,8 +223,12 @@ goes to a remote model, the TUI asks once per session (y/n).
 - `/mcp` needs the bearer token; rmcp also rejects non-loopback `Host` headers.
 - The `nql_query` tool parses the statement and runs only reads (fails closed
   on anything it cannot parse); `export … to` a path is refused.
-- A long lab run keeps the database in use until it finishes; reopening the
-  same project during that time fails with an "already open" error.
+- Closing the project (or opening or deleting one) stops the lab work that
+  uses it, so the database can be opened again at once. Runs and evaluations
+  are dropped and not stored; embeddings and reports stop between items and
+  keep what they wrote. Building a full-text index or communities is one
+  engine call: it finishes first. Nothing is added to the timeline of a
+  project opened meanwhile.
 
 ## References
 

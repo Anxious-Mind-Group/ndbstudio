@@ -11,6 +11,7 @@ use std::time::Instant;
 use anyhow::anyhow;
 use nopaldb::Graph;
 
+use super::Stop;
 use super::communities::{self, BuildOptions, BuildOutcome, ReportsOutcome};
 use super::evals::{self, EvalCell, EvalQuestion, EvalReport, EvalSet, EvalStore};
 use super::ingest::{self, EmbedOutcome, EmbedRequest};
@@ -569,6 +570,7 @@ impl LabService {
         &self,
         graph: &Graph,
         request: &EmbedRequest,
+        stop: &Stop,
     ) -> LabResult<(EmbedOutcome, LabEvent)> {
         let client = self.provider(&request.provider)?;
         if client.config().is_remote_model(&request.model) && !request.allow_remote {
@@ -577,7 +579,7 @@ impl LabService {
             ));
         }
         let started = Instant::now();
-        let outcome = ingest::embed_label(graph, &client, request).await?;
+        let outcome = ingest::embed_label(graph, &client, request, stop).await?;
         let event = LabEvent {
             label: format!("lab: embed {} with {}", request.label, outcome.db_model),
             summary: format!(
@@ -657,6 +659,7 @@ impl LabService {
         level: Option<usize>,
         limit: usize,
         allow_remote: bool,
+        stop: &Stop,
     ) -> LabResult<(ReportsOutcome, LabEvent)> {
         let (chat, embedder, _) = self
             .prepare(
@@ -673,6 +676,7 @@ impl LabService {
             level,
             limit.clamp(1, 100),
             embedder.as_ref(),
+            stop,
         )
         .await?;
         let event = LabEvent {

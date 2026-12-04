@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use nopaldb::{Graph, PropertyValue};
 use serde::{Deserialize, Serialize};
 
+use super::Stop;
 use super::providers::ProviderClient;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,12 +53,16 @@ pub struct EmbedOutcome {
     pub dimension: Option<usize>,
     pub input_tokens: u64,
     pub duration_ms: f64,
+    /// Stopped before the end (the project was closed); what was embedded
+    /// is kept.
+    pub stopped: bool,
 }
 
 pub async fn embed_label(
     graph: &Graph,
     client: &ProviderClient,
     request: &EmbedRequest,
+    stop: &Stop,
 ) -> Result<EmbedOutcome> {
     let started = Instant::now();
     let db_model = request
@@ -79,9 +84,14 @@ pub async fn embed_label(
         dimension: None,
         input_tokens: 0,
         duration_ms: 0.0,
+        stopped: false,
     };
     let mut pending = Vec::new();
     for node in nodes.into_iter().take(request.limit.max(1)) {
+        if stop.requested() {
+            outcome.stopped = true;
+            break;
+        }
         if request.only_missing && graph.get_node_embedding(node.id, &db_model).await.is_ok() {
             outcome.skipped_existing += 1;
             continue;
@@ -94,6 +104,10 @@ pub async fn embed_label(
         pending.push((node.id, text));
     }
     for batch in pending.chunks(request.batch_size.clamp(1, 256)) {
+        if outcome.stopped || stop.requested() {
+            outcome.stopped = true;
+            break;
+        }
         let inputs: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
         let vectors = client.embed(&request.model, &inputs).await?;
         outcome.input_tokens += vectors.input_tokens;
