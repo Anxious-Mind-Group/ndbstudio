@@ -83,6 +83,15 @@ Las corridas se guardan por base en `~/.ndstudio/lab_runs/` (las 200 más
 recientes). En el timeline aparecen como entradas `lab: …`, que no se pueden
 re-ejecutar como NQL.
 
+Mientras una corrida trabaja, su tarjeta (y la pestaña Answer de la TUI)
+muestra cada paso al terminar y la respuesta mientras el modelo la escribe.
+Los modos locales transmiten la respuesta token a token; global y las rondas
+con herramientas del agente la muestran cuando está completa. Cancel detiene
+la corrida y no se guarda nada. Los clientes pueden usar
+`POST /api/lab/run/stream` (server-sent events `step`, `text` y al final
+`done` con la corrida guardada) o `POST /api/lab/run` (una sola respuesta
+JSON).
+
 Los modelos de razonamiento (qwen3, deepseek-r1…) gastan tokens pensando antes
 de responder. Si una corrida dice que el modelo se detuvo en el límite de
 tokens, sube "max tokens". Por eso el modelo de chat por defecto evita los

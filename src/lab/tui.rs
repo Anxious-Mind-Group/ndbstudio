@@ -31,7 +31,7 @@ use super::ingest::EmbedRequest;
 use super::mcp_client::McpServerStatus;
 use super::mcp_server;
 use super::providers::{looks_like_embedder, looks_like_reasoner};
-use super::rag::{RagMode, RagParams, RagRun, RunSettings};
+use super::rag::{RagMode, RagParams, RagRun, RunEvent, RunSettings};
 use super::service::{LabError, LabEvent, LabService, VectorTag};
 use super::tools::{GraphTools, LAB_LABELS};
 use crate::tui_lab::{LabOutcome, LabRecord};
@@ -194,6 +194,9 @@ struct DataStatus {
 
 enum JobMsg {
     Progress(String),
+    /// A run started (`Some`) or ended (`None`); its answer streams in `Text`.
+    Live(Option<RagMode>),
+    Text(String),
     Run(Box<RagRun>),
     Event(LabEvent),
     Info(String),
@@ -203,7 +206,9 @@ enum JobMsg {
     Status(DataStatus),
     Mcp(Vec<McpServerStatus>),
     EvalShow(Box<EvalSet>),
-    Done { blocking: bool },
+    Done {
+        blocking: bool,
+    },
 }
 
 async fn data_status(service: &LabService, graph: &Graph, extra_tags: &[String]) -> DataStatus {
@@ -270,12 +275,25 @@ async fn run_job(
                     .await?;
                 let total = modes.len();
                 for (i, mode) in modes.into_iter().enumerate() {
-                    send(JobMsg::Progress(format!(
-                        "{} ({}/{total})",
-                        mode.label(),
-                        i + 1
-                    )));
-                    let (run, event) = service
+                    let progress = format!("{} ({}/{total})", mode.label(), i + 1);
+                    send(JobMsg::Progress(progress.clone()));
+                    send(JobMsg::Live(Some(mode)));
+                    // Steps and answer text arrive while the run works.
+                    let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+                    let forward = {
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            while let Some(event) = incoming.recv().await {
+                                let _ = tx.send(match event {
+                                    RunEvent::Step(step) => {
+                                        JobMsg::Progress(format!("{progress} · {} done", step.name))
+                                    }
+                                    RunEvent::Text { text } => JobMsg::Text(text),
+                                });
+                            }
+                        })
+                    };
+                    let outcome = service
                         .execute_run(
                             graph.clone(),
                             db_path.clone(),
@@ -284,8 +302,12 @@ async fn run_job(
                             &settings,
                             &params,
                             allow_remote,
+                            Some(events),
                         )
-                        .await?;
+                        .await;
+                    let _ = forward.await;
+                    send(JobMsg::Live(None));
+                    let (run, event) = outcome?;
                     send(JobMsg::Run(Box::new(run)));
                     send(JobMsg::Event(event));
                 }
@@ -574,6 +596,8 @@ pub struct LabScreen {
     show_help: bool,
     /// An evaluation set whose newest report is shown over the screen.
     eval_view: Option<EvalSet>,
+    /// The answer of the run in progress, as the model writes it.
+    live: Option<(RagMode, String)>,
 
     focus: Focus,
     question: String,
@@ -640,6 +664,7 @@ impl LabScreen {
             picker: None,
             show_help: false,
             eval_view: None,
+            live: None,
             focus: Focus::Question,
             question: String::new(),
             command_line: false,
@@ -797,6 +822,12 @@ impl LabScreen {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 JobMsg::Progress(text) => self.progress = Some(text),
+                JobMsg::Live(mode) => self.live = mode.map(|m| (m, String::new())),
+                JobMsg::Text(text) => {
+                    if let Some((_, answer)) = self.live.as_mut() {
+                        answer.push_str(&text);
+                    }
+                }
                 JobMsg::Run(run) => {
                     if let Some(err) = &run.error {
                         self.fail(format!("{}: {err}", run.mode.label()));
@@ -2320,6 +2351,40 @@ impl LabScreen {
             .title(Line::from(tabs));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        // The answer being written, unless the user is reading finished
+        // runs (focus on Runs or Detail).
+        if let Some((mode, answer)) = &self.live
+            && self.detail == DetailTab::Answer
+            && !matches!(self.focus, Focus::Runs | Focus::Detail)
+        {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!("{} · writing…", mode.label()),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            if answer.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "retrieving context; the answer appears here as it is written",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                lines.extend(answer.lines().map(|l| Line::from(l.to_string())));
+            }
+            // Keep the newest text in view.
+            let height = inner.height.max(1) as usize;
+            let width = inner.width.max(1) as usize;
+            let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum();
+            let scroll = rows.saturating_sub(height) as u16;
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0)),
+                inner,
+            );
+            return;
+        }
         let Some(run) = self.selected_run() else {
             f.render_widget(
                 Paragraph::new(Span::styled(

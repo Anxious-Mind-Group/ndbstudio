@@ -70,6 +70,13 @@ calls. Answers cite nodes as `[n3]`; citations and seeds are clickable and
 per database in `~/.ndstudio/lab_runs/` (the newest 200) and appear in the
 timeline as `lab: …` entries, which are not re-runnable as NQL.
 
+While a run works, its card (and the TUI's Answer tab) shows each step as it
+ends and the answer as the model writes it. Local modes stream the answer
+token by token; global and the agent's tool rounds show their answer when it
+is complete. Cancel stops the run and nothing is stored. Clients can use
+`POST /api/lab/run/stream` (server-sent events `step`, `text`, then `done`
+with the stored run) or `POST /api/lab/run` (one JSON reply).
+
 Reasoning models (qwen3, deepseek-r1…) spend tokens thinking before they
 answer; if a run reports that the model stopped at the token limit, raise
 "max tokens". The default chat model avoids models whose name says they

@@ -86,6 +86,58 @@ function askRemoteConsent(what) {
 async function labCall(path, body, what, signal = undefined) {
   const send = () =>
     api(path, { method: "POST", body: JSON.stringify({ ...body, allow_remote: remoteConsentGiven() }), signal });
+  return withRemoteConsent(send, what);
+}
+
+// Like labCall, for an endpoint that answers with server-sent events:
+// `onEvent(name, data)` gets each `step` and `text`; resolves with `done`.
+async function labStream(path, body, what, signal, onEvent) {
+  const send = async () => {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, allow_remote: remoteConsentGiven() }),
+      signal,
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw new Error(text || `HTTP ${response.status} on ${path}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let result = null;
+    const handle = (block) => {
+      let event = "message";
+      const data = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      }
+      if (!data.length) return;
+      const payload = JSON.parse(data.join("\n"));
+      if (event === "done") result = payload;
+      else if (event === "error") throw new Error(payload.error || "the run failed");
+      else onEvent(event, payload);
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let cut;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        handle(buffer.slice(0, cut));
+        buffer = buffer.slice(cut + 2);
+      }
+    }
+    if (buffer.trim()) handle(buffer);
+    if (!result) throw new Error("the run ended without a result");
+    return result;
+  };
+  return withRemoteConsent(send, what);
+}
+
+async function withRemoteConsent(send, what) {
   try {
     return await send();
   } catch (err) {
@@ -339,7 +391,7 @@ async function runLab() {
   const started = performance.now();
   const body = { question, settings, params: labParams() };
   // One request per mode: each card fills in as soon as its run is done.
-  const slots = modes.map((mode) => ({ pending: true, mode }));
+  const slots = modes.map((mode, index) => ({ pending: true, mode, index }));
   lab.lastRuns = [];
   renderLabResults(slots);
   let cancelled = false;
@@ -347,8 +399,14 @@ async function runLab() {
     for (const [i, mode] of modes.entries()) {
       const label = LAB_MODES.find((m) => m.id === mode)?.label || mode;
       setRunStatus(`running ${label} (${i + 1}/${modes.length})…`, "busy");
+      slots[i].live = { steps: [], text: "" };
+      renderLabResults(slots);
       try {
-        const run = await labCall("/api/lab/run", { ...body, mode }, "This run", lab.abort.signal);
+        const run = await labStream("/api/lab/run/stream", { ...body, mode }, "This run", lab.abort.signal, (event, data) => {
+          if (event === "step") slots[i].live.steps.push(data);
+          else if (event === "text") slots[i].live.text += data.text;
+          scheduleLiveUpdate(slots[i]);
+        });
         slots[i] = run;
         lab.lastRuns.push(run);
       } catch (err) {
@@ -497,8 +555,41 @@ function emptyRows(count) {
   return "<div></div>".repeat(Math.max(count, 0));
 }
 
+// The card of the run in progress: finished steps and the answer as it is
+// written. Updated in place, at most once a frame, not re-rendered.
+let liveFrame = null;
+
+function scheduleLiveUpdate(slot) {
+  if (liveFrame) return;
+  liveFrame = requestAnimationFrame(() => {
+    liveFrame = null;
+    const card = document.getElementById(`labLive${slot.index}`);
+    if (!card || !slot.live) return;
+    card.querySelector(".lab-live-steps").innerHTML = liveStepsHtml(slot.live.steps);
+    const answer = card.querySelector(".lab-live-answer");
+    answer.textContent = slot.live.text;
+    answer.hidden = !slot.live.text;
+    card.querySelector(".lab-live-wait").hidden = Boolean(slot.live.text);
+  });
+}
+
+function liveStepsHtml(steps) {
+  return steps
+    .map((step) => `<li><span class="lab-wf-name">${escapeHtml(step.name)}</span> <span class="lab-wf-ms">${formatMs(step.ms)}</span> <span class="lab-hint">${escapeHtml(step.detail)}</span></li>`)
+    .join("");
+}
+
 function renderSlotCard(slot) {
   const mode = LAB_MODES.find((m) => m.id === slot.mode)?.label || slot.mode;
+  if (slot.pending && slot.live) {
+    return `<article id="labLive${slot.index}" class="lab-card lab-run lab-run-pending lab-run-live" aria-busy="true">
+      <header class="lab-run-header"><strong>${escapeHtml(mode)}</strong><span class="badge badge-accent">running…</span></header>
+      <ol class="lab-live-steps" aria-label="Finished steps">${liveStepsHtml(slot.live.steps)}</ol>
+      <p class="lab-live-wait lab-hint"${slot.live.text ? " hidden" : ""}>Retrieving context; the answer appears here as the model writes it.</p>
+      <div class="lab-answer lab-live-answer"${slot.live.text ? "" : " hidden"}>${escapeHtml(slot.live.text)}</div>
+      ${emptyRows(LAB_CARD_ROWS - 3)}
+    </article>`;
+  }
   if (slot.pending) {
     return `<article class="lab-card lab-run lab-run-pending" aria-busy="true">
       <header class="lab-run-header"><strong>${escapeHtml(mode)}</strong><span class="badge">waiting…</span></header>

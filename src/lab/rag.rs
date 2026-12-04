@@ -192,7 +192,59 @@ Start with `schema_info` when you do not know the labels and edge types, use `se
 NQL is not Cypher: `find n.name from (n:Label)-[:TYPE]->(m) where … order by … limit …`. \
 When you answer, cite node ids in square brackets, e.g. [0196f…], and say what you could not find.";
 
+/// What a run reports while it works: each step as it ends, and the answer
+/// text as the model writes it (local modes and the agent's last round).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunEvent {
+    Step(Step),
+    Text { text: String },
+}
+
+pub type RunEvents = tokio::sync::mpsc::UnboundedSender<RunEvent>;
+
+fn push_step(run: &mut RagRun, events: Option<&RunEvents>, step: Step) {
+    if let Some(tx) = events {
+        let _ = tx.send(RunEvent::Step(step.clone()));
+    }
+    run.steps.push(step);
+}
+
+/// Sends the request, streaming the answer when someone is listening.
+/// Rounds that offer tools are not streamed; when such a round is the
+/// answer (no tool calls), its text is sent in one piece, so the text
+/// events always add up to the answer.
+async fn ask_model(
+    chat: &ProviderClient,
+    request: &ChatRequest,
+    events: Option<&RunEvents>,
+) -> Result<ChatResponse> {
+    let Some(tx) = events else {
+        return chat.chat(request).await;
+    };
+    if !request.tools.is_empty() {
+        let response = chat.chat(request).await?;
+        let text = response.text();
+        if response.tool_uses().is_empty() && !text.is_empty() {
+            let _ = tx.send(RunEvent::Text { text });
+        }
+        return Ok(response);
+    }
+    let tx = tx.clone();
+    chat.chat_stream(request, &mut |text: &str| {
+        let _ = tx.send(RunEvent::Text {
+            text: text.to_string(),
+        });
+    })
+    .await
+}
+
 pub async fn run(inputs: RunInputs<'_>) -> RagRun {
+    run_with_events(inputs, None).await
+}
+
+pub async fn run_with_events(inputs: RunInputs<'_>, events: Option<RunEvents>) -> RagRun {
+    let events = events.as_ref();
     let started = Instant::now();
     let mut run = RagRun {
         id: new_run_id(),
@@ -219,9 +271,9 @@ pub async fn run(inputs: RunInputs<'_>) -> RagRun {
         total_ms: 0.0,
     };
     let result = match inputs.mode {
-        RagMode::Global => run_global(&inputs, &mut run).await,
-        RagMode::Agentic => run_agentic(&inputs, &mut run).await,
-        _ => run_local(&inputs, &mut run).await,
+        RagMode::Global => run_global(&inputs, &mut run, events).await,
+        RagMode::Agentic => run_agentic(&inputs, &mut run, events).await,
+        _ => run_local(&inputs, &mut run, events).await,
     };
     if let Err(err) = result {
         run.error = Some(format!("{err:#}"));
@@ -230,7 +282,11 @@ pub async fn run(inputs: RunInputs<'_>) -> RagRun {
     run
 }
 
-async fn run_local(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
+async fn run_local(
+    inputs: &RunInputs<'_>,
+    run: &mut RagRun,
+    events: Option<&RunEvents>,
+) -> Result<()> {
     let tools = GraphTools {
         graph: inputs.graph.clone(),
         embedder: inputs.embedder.clone(),
@@ -258,24 +314,28 @@ async fn run_local(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
             use_vector,
         )
         .await?;
-    run.steps.push(Step {
-        name: "search".into(),
-        ms: ms(t),
-        detail: format!(
-            "{} seeds ({}{})",
-            hits.len(),
-            if use_text && tools.has_fulltext_index().await {
-                "full-text"
-            } else {
-                "no full-text"
-            },
-            if use_vector && inputs.embedder.is_some() {
-                " + vector"
-            } else {
-                ""
-            }
-        ),
-    });
+    push_step(
+        run,
+        events,
+        Step {
+            name: "search".into(),
+            ms: ms(t),
+            detail: format!(
+                "{} seeds ({}{})",
+                hits.len(),
+                if use_text && tools.has_fulltext_index().await {
+                    "full-text"
+                } else {
+                    "no full-text"
+                },
+                if use_vector && inputs.embedder.is_some() {
+                    " + vector"
+                } else {
+                    ""
+                }
+            ),
+        },
+    );
     run.seeds = hits
         .iter()
         .map(|hit| Seed {
@@ -308,18 +368,22 @@ async fn run_local(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
                     },
                 )
                 .await?;
-            run.steps.push(Step {
-                name: "expand".into(),
-                ms: ms(t),
-                detail: format!(
-                    "{} nodes, {} edges ({}, depth {}{})",
-                    nodes.len(),
-                    edges.len(),
-                    if ppr { "ppr" } else { "bfs" },
-                    params.depth,
-                    if truncated { ", truncated" } else { "" }
-                ),
-            });
+            push_step(
+                run,
+                events,
+                Step {
+                    name: "expand".into(),
+                    ms: ms(t),
+                    detail: format!(
+                        "{} nodes, {} edges ({}, depth {}{})",
+                        nodes.len(),
+                        edges.len(),
+                        if ppr { "ppr" } else { "bfs" },
+                        params.depth,
+                        if truncated { ", truncated" } else { "" }
+                    ),
+                },
+            );
             (order_seeds_first(nodes, &seed_ids), edges)
         }
         None => {
@@ -335,59 +399,69 @@ async fn run_local(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
 
     let t = Instant::now();
     build_context(run, &nodes, &edges, params.max_context_chars);
-    run.steps.push(Step {
-        name: "context".into(),
-        ms: ms(t),
-        detail: format!(
-            "{} chars, {} nodes{}",
-            run.context_text.chars().count(),
-            run.context_node_ids.len(),
-            if run.context_truncated {
-                " (truncated)"
-            } else {
-                ""
-            }
-        ),
-    });
+    push_step(
+        run,
+        events,
+        Step {
+            name: "context".into(),
+            ms: ms(t),
+            detail: format!(
+                "{} chars, {} nodes{}",
+                run.context_text.chars().count(),
+                run.context_node_ids.len(),
+                if run.context_truncated {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            ),
+        },
+    );
 
     if params.retrieval_only {
         return Ok(());
     }
 
     let t = Instant::now();
-    let response = inputs
-        .chat
-        .chat(&ChatRequest {
-            model: inputs.settings.chat_model.clone(),
-            system: Some(LOCAL_SYSTEM_PROMPT.into()),
-            messages: vec![Message::user(format!(
-                "Context:\n{}\n\nQuestion: {}",
-                run.context_text, inputs.question
-            ))],
-            tools: Vec::new(),
-            max_tokens: params.max_tokens,
-            temperature: Some(params.temperature),
-        })
-        .await?;
+    let request = ChatRequest {
+        model: inputs.settings.chat_model.clone(),
+        system: Some(LOCAL_SYSTEM_PROMPT.into()),
+        messages: vec![Message::user(format!(
+            "Context:\n{}\n\nQuestion: {}",
+            run.context_text, inputs.question
+        ))],
+        tools: Vec::new(),
+        max_tokens: params.max_tokens,
+        temperature: Some(params.temperature),
+    };
+    let response = ask_model(&inputs.chat, &request, events).await?;
     run.llm_calls += 1;
     run.usage.add(&response.usage);
     run.answer = response.text();
     flag_empty_answer(run, &response);
     run.cited_ids = cited_ids_from_handles(&run.answer, &run.handles);
-    run.steps.push(Step {
-        name: "generate".into(),
-        ms: ms(t),
-        detail: format!(
-            "{} in / {} out tokens, {} citations",
-            response.usage.input_tokens,
-            response.usage.output_tokens,
-            run.cited_ids.len()
-        ),
-    });
+    push_step(
+        run,
+        events,
+        Step {
+            name: "generate".into(),
+            ms: ms(t),
+            detail: format!(
+                "{} in / {} out tokens, {} citations",
+                response.usage.input_tokens,
+                response.usage.output_tokens,
+                run.cited_ids.len()
+            ),
+        },
+    );
     Ok(())
 }
 
-async fn run_global(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
+async fn run_global(
+    inputs: &RunInputs<'_>,
+    run: &mut RagRun,
+    events: Option<&RunEvents>,
+) -> Result<()> {
     let t = Instant::now();
     let answer = communities::global_answer(
         &inputs.graph,
@@ -399,16 +473,20 @@ async fn run_global(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
         inputs.params.max_tokens,
     )
     .await?;
-    run.steps.push(Step {
-        name: "map-reduce".into(),
-        ms: ms(t),
-        detail: format!(
-            "{} reports, {} points kept, {} model calls",
-            answer.reports_used,
-            answer.partial_answers.len(),
-            answer.llm_calls
-        ),
-    });
+    push_step(
+        run,
+        events,
+        Step {
+            name: "map-reduce".into(),
+            ms: ms(t),
+            detail: format!(
+                "{} reports, {} points kept, {} model calls",
+                answer.reports_used,
+                answer.partial_answers.len(),
+                answer.llm_calls
+            ),
+        },
+    );
     run.llm_calls += answer.llm_calls;
     run.usage.add(&answer.usage);
     run.context_text = serde_json::to_string_pretty(&answer.partial_answers).unwrap_or_default();
@@ -427,7 +505,11 @@ async fn run_global(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
     Ok(())
 }
 
-async fn run_agentic(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
+async fn run_agentic(
+    inputs: &RunInputs<'_>,
+    run: &mut RagRun,
+    events: Option<&RunEvents>,
+) -> Result<()> {
     let tools = GraphTools {
         graph: inputs.graph.clone(),
         embedder: inputs.embedder.clone(),
@@ -441,38 +523,41 @@ async fn run_agentic(inputs: &RunInputs<'_>, run: &mut RagRun) -> Result<()> {
     let rounds = inputs.params.max_tool_rounds.clamp(1, 20);
     for round in 0..=rounds {
         let t = Instant::now();
-        let response = inputs
-            .chat
-            .chat(&ChatRequest {
-                model: inputs.settings.chat_model.clone(),
-                system: Some(AGENT_SYSTEM_PROMPT.into()),
-                messages: messages.clone(),
-                // Last round: no tools, so the model has to answer.
-                tools: if round == rounds {
-                    Vec::new()
-                } else {
-                    specs.clone()
-                },
-                max_tokens: inputs.params.max_tokens,
-                temperature: Some(inputs.params.temperature),
-            })
-            .await?;
+        let request = ChatRequest {
+            model: inputs.settings.chat_model.clone(),
+            system: Some(AGENT_SYSTEM_PROMPT.into()),
+            messages: messages.clone(),
+            // Last round: no tools, so the model has to answer.
+            tools: if round == rounds {
+                Vec::new()
+            } else {
+                specs.clone()
+            },
+            max_tokens: inputs.params.max_tokens,
+            temperature: Some(inputs.params.temperature),
+        };
+        // Rounds with tools are not streamed (`chat_stream` falls back).
+        let response = ask_model(&inputs.chat, &request, events).await?;
         run.llm_calls += 1;
         run.usage.add(&response.usage);
         let calls = response.tool_uses();
-        run.steps.push(Step {
-            name: format!("model round {}", round + 1),
-            ms: ms(t),
-            detail: if calls.is_empty() {
-                "answer".into()
-            } else {
-                calls
-                    .iter()
-                    .map(|(_, name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+        push_step(
+            run,
+            events,
+            Step {
+                name: format!("model round {}", round + 1),
+                ms: ms(t),
+                detail: if calls.is_empty() {
+                    "answer".into()
+                } else {
+                    calls
+                        .iter()
+                        .map(|(_, name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
             },
-        });
+        );
         if calls.is_empty() {
             run.answer = response.text();
             flag_empty_answer(run, &response);
