@@ -36,6 +36,9 @@
   `nopaldb`.
 
 ### Fixed
+- Lab: requests to Anthropic no longer send `temperature`, which current
+  Claude models reject (HTTP 400). It is still sent to OpenAI-compatible
+  providers.
 - `upsert` was recorded as a read in the timeline and did not invalidate the
   result cache.
 - `create unique index` was not treated as a schema change.

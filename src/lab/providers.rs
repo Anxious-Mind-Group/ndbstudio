@@ -795,9 +795,9 @@ fn anthropic_request(request: &ChatRequest) -> Value {
     if let Some(system) = &request.system {
         body["system"] = json!(system);
     }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
-    }
+    // No `temperature`: current Claude models reject sampling parameters
+    // (or any value but the default), so it is only sent to
+    // OpenAI-compatible providers.
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
             request
@@ -1350,11 +1350,14 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "t1");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        // Current Claude models reject sampling parameters.
+        assert!(body.get("temperature").is_none());
     }
 
     #[test]
     fn openai_request_shape() {
         let body = openai_request(&tool_round_trip(), false);
+        assert_eq!(body["temperature"], 0.0);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[2]["role"], "assistant");

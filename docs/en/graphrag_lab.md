@@ -82,6 +82,10 @@ answer; if a run reports that the model stopped at the token limit, raise
 "max tokens". The default chat model avoids models whose name says they
 reason.
 
+Temperature is only sent to OpenAI-compatible providers (Ollama, OpenAI and
+the custom one). Current Claude models do not accept it, so Anthropic
+requests leave it out.
+
 ### Stored vectors
 
 The engine cannot list embedding tags, so the lab probes a sample of up to 24
