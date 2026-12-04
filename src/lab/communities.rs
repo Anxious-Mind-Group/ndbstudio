@@ -21,6 +21,7 @@ use nopaldb::{Direction, ExpandOptions, Graph, NqlResult, Rank};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::Stop;
 use super::providers::{ChatRequest, Message, ProviderClient, Usage};
 use super::tools::{QueryEmbedder, pv_to_json};
 
@@ -150,6 +151,9 @@ pub struct ReportsOutcome {
     pub usage: Usage,
     pub llm_calls: usize,
     pub duration_ms: f64,
+    /// Stopped before the end (the project was closed); written reports
+    /// are kept.
+    pub stopped: bool,
 }
 
 /// Writes reports for communities that have none or whose content changed,
@@ -161,6 +165,7 @@ pub async fn write_reports(
     level: Option<usize>,
     limit: usize,
     embedder: Option<&QueryEmbedder>,
+    stop: &Stop,
 ) -> Result<ReportsOutcome> {
     let started = Instant::now();
     let pending: Vec<_> = graph
@@ -176,8 +181,13 @@ pub async fn write_reports(
         usage: Usage::default(),
         llm_calls: 0,
         duration_ms: 0.0,
+        stopped: false,
     };
     for entry in pending.into_iter().take(limit) {
+        if stop.requested() {
+            outcome.stopped = true;
+            break;
+        }
         match write_one_report(
             graph,
             chat,

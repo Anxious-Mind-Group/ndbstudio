@@ -65,6 +65,32 @@ pub struct WorkbenchState {
     session_restored: bool,
     registry: ProjectRegistry,
     pending_db_path: Option<String>,
+    /// Goes up whenever the open graph changes (open, create, close,
+    /// delete), so lab work started on one project can tell it is gone.
+    #[cfg(feature = "lab")]
+    project_epoch: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+/// What lab work holds while it uses a project: it is closed once the
+/// workbench opens, closes or deletes a project after the work started.
+#[cfg(feature = "lab")]
+#[derive(Clone)]
+pub struct ProjectGuard {
+    rx: tokio::sync::watch::Receiver<u64>,
+    epoch: u64,
+}
+
+#[cfg(feature = "lab")]
+impl ProjectGuard {
+    pub fn is_closed(&self) -> bool {
+        *self.rx.borrow() != self.epoch
+    }
+
+    /// Resolves when the project is closed (or the workbench is gone).
+    pub async fn closed(&self) {
+        let mut rx = self.rx.clone();
+        let _ = rx.wait_for(|epoch| *epoch != self.epoch).await;
+    }
 }
 
 #[cfg(feature = "web")]
@@ -78,6 +104,8 @@ impl WorkbenchState {
             session_restored: false,
             registry,
             pending_db_path: None,
+            #[cfg(feature = "lab")]
+            project_epoch: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
         };
 
         match db_path.map(str::trim).filter(|path| !path.is_empty()) {
@@ -119,6 +147,7 @@ impl WorkbenchState {
     fn open_pending_path(&mut self, db_path: &str) -> Result<()> {
         self.db_path.clear();
         self.graph = None;
+        self.project_changed();
         self.session = SessionState::new("");
         self.session_restored = false;
         self.pending_db_path = Some(db_path.to_string());
@@ -131,6 +160,35 @@ impl WorkbenchState {
     #[cfg(feature = "lab")]
     pub fn graph_handle(&self) -> Option<Graph> {
         self.graph.clone()
+    }
+
+    /// A workbench with `graph` open that never reads or writes
+    /// `~/.ndstudio` (no registry, no session file), for tests.
+    #[cfg(all(test, feature = "lab"))]
+    pub fn with_graph_for_tests(db_path: &str, graph: Graph) -> Self {
+        Self {
+            db_path: db_path.to_string(),
+            graph: Some(graph),
+            session: SessionState::new(db_path),
+            session_restored: false,
+            registry: ProjectRegistry::default(),
+            pending_db_path: None,
+            project_epoch: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
+
+    /// A guard that tells lab work when the project it started on is
+    /// closed.
+    #[cfg(feature = "lab")]
+    pub fn project_guard(&self) -> ProjectGuard {
+        let rx = self.project_epoch.subscribe();
+        let epoch = *rx.borrow();
+        ProjectGuard { rx, epoch }
+    }
+
+    fn project_changed(&self) {
+        #[cfg(feature = "lab")]
+        self.project_epoch.send_modify(|epoch| *epoch += 1);
     }
 
     #[cfg(feature = "lab")]
@@ -209,6 +267,7 @@ impl WorkbenchState {
 
         self.db_path = normalized.to_string();
         self.graph = Some(graph);
+        self.project_changed();
         self.session = session;
         self.session_restored = session_restored;
         self.pending_db_path = None;
@@ -271,6 +330,7 @@ impl WorkbenchState {
         if let Some((graph, (session, session_restored))) = reopened {
             self.db_path = resolved_path;
             self.graph = Some(graph);
+            self.project_changed();
             self.session = session;
             self.session_restored = session_restored;
         }
@@ -343,6 +403,7 @@ impl WorkbenchState {
         if self.db_path == db_path {
             self.db_path.clear();
             self.graph = None;
+            self.project_changed();
             self.session = SessionState::new("");
             self.session_restored = false;
             self.pending_db_path = None;
@@ -354,6 +415,7 @@ impl WorkbenchState {
     pub fn close_project(&mut self) -> Result<()> {
         self.db_path.clear();
         self.graph = None;
+        self.project_changed();
         self.session = SessionState::new("");
         self.session_restored = false;
         self.pending_db_path = None;

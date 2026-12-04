@@ -25,6 +25,7 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::Stop;
 use super::communities::{self, BuildOptions, ReportStatusSummary};
 use super::evals::EvalSet;
 use super::ingest::EmbedRequest;
@@ -314,7 +315,7 @@ async fn run_job(
             }
             Job::Embed(mut request) => {
                 request.allow_remote = allow_remote;
-                let (outcome, event) = service.embed(&graph, &request).await?;
+                let (outcome, event) = service.embed(&graph, &request, &Stop::never()).await?;
                 send(JobMsg::Info(format!(
                     "{} embedded ({} dims), {} already had vectors, {} without text",
                     outcome.embedded,
@@ -353,7 +354,7 @@ async fn run_job(
             }
             Job::Reports { settings, limit } => {
                 let (outcome, event) = service
-                    .write_reports(&graph, &settings, None, limit, allow_remote)
+                    .write_reports(&graph, &settings, None, limit, allow_remote, &Stop::never())
                     .await?;
                 send(JobMsg::Info(format!(
                     "{} reports written, {} remaining{}",

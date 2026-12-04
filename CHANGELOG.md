@@ -88,6 +88,12 @@
   it ends and the answer as the model writes it (OpenAI-compatible and
   Anthropic streaming). `POST /api/lab/run/stream` serves the run as
   server-sent events; Cancel still stores nothing.
+- Closing, opening or deleting a project in the web workbench stops the lab
+  work running on the previous one, so its database can be reopened at once:
+  runs and evaluations are dropped (HTTP 409, or an `error` event when
+  streamed), embeddings and reports stop between items. A lab action that
+  ends after another project was opened is no longer recorded in that
+  project's timeline.
 
 ### Removed
 - `sketch` and `commit` from editor highlighting (the engine rejects them).

@@ -17,3 +17,25 @@ pub mod web;
 
 #[cfg(test)]
 mod tests;
+
+use crate::workbench::ProjectGuard;
+
+/// Asks a long lab write (embeddings, reports) to stop between items. The
+/// web sets it when the project the write started on is closed; the TUI
+/// never does.
+#[derive(Clone, Default)]
+pub struct Stop(Option<ProjectGuard>);
+
+impl Stop {
+    pub fn never() -> Self {
+        Self(None)
+    }
+
+    pub fn on_close(guard: ProjectGuard) -> Self {
+        Self(Some(guard))
+    }
+
+    pub fn requested(&self) -> bool {
+        self.0.as_ref().is_some_and(ProjectGuard::is_closed)
+    }
+}

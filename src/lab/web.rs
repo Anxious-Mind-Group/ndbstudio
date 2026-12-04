@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use super::Stop;
 use super::communities::{self, BuildOptions};
 use super::evals::{EvalCell, EvalSet, ModeSummary, summarize};
 use super::ingest::EmbedRequest;
@@ -40,7 +41,7 @@ use super::mcp_server::{self, LabMcpServer};
 use super::rag::{self, RagMode, RagParams, RagRun, RunEvent, RunSettings};
 use super::service::{EvalSetInput, LabError, LabEvent, LabService};
 use super::tools::GraphTools;
-use crate::workbench::WorkbenchState;
+use crate::workbench::{ProjectGuard, WorkbenchState};
 
 type WebError = (StatusCode, Json<Value>);
 
@@ -110,6 +111,21 @@ pub async fn router(
 
     println!("NDBStudio MCP endpoint: {mcp_url} (bearer token: {token})");
     Ok(api.merge(mcp))
+}
+
+/// The lab API over `workbench` with a given service (no MCP), for tests.
+#[cfg(test)]
+pub(crate) fn api_for_tests(workbench: Arc<RwLock<WorkbenchState>>, service: LabService) -> Router {
+    let state = LabState {
+        workbench,
+        service,
+        mcp_token: Arc::new(String::new()),
+        mcp_url: Arc::new(String::new()),
+    };
+    Router::new()
+        .route("/api/lab/run", post(run))
+        .route("/api/lab/run/stream", post(run_stream))
+        .with_state(state)
 }
 
 // ── Guards ────────────────────────────────────────────────────────────────
@@ -221,6 +237,37 @@ fn lab_error(err: LabError) -> WebError {
     }
 }
 
+const PROJECT_CLOSED: &str = "the project was closed while this ran; nothing was stored";
+
+fn project_closed(message: impl Into<String>) -> WebError {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": message.into(), "code": "project_closed"})),
+    )
+}
+
+/// Runs `work` until it ends or the project it started on is closed. Then
+/// the work is dropped, and with it its graph handle, so the database can
+/// be opened again at once.
+async fn until_closed<T>(
+    guard: &ProjectGuard,
+    work: impl Future<Output = Result<T, WebError>>,
+) -> Result<T, WebError> {
+    tokio::select! {
+        biased;
+        _ = guard.closed() => Err(project_closed(PROJECT_CLOSED)),
+        outcome = work => outcome,
+    }
+}
+
+/// The open project as lab work holds it: a graph handle, its path and a
+/// guard that tells when it is closed.
+struct Project {
+    graph: nopaldb::Graph,
+    db_path: String,
+    guard: ProjectGuard,
+}
+
 impl LabState {
     async fn graph(&self) -> Result<(nopaldb::Graph, String), WebError> {
         let workbench = self.workbench.read().await;
@@ -230,10 +277,27 @@ impl LabState {
         Ok((graph, workbench.current_db_path().to_string()))
     }
 
+    async fn project(&self) -> Result<Project, WebError> {
+        let workbench = self.workbench.read().await;
+        let graph = workbench
+            .graph_handle()
+            .ok_or_else(|| bad_request("no project is open"))?;
+        Ok(Project {
+            graph,
+            db_path: workbench.current_db_path().to_string(),
+            guard: workbench.project_guard(),
+        })
+    }
+
     /// Records a lab action in the session timeline and refreshes the
-    /// schema after writes, as `run_query` does.
-    async fn record(&self, event: LabEvent) {
+    /// schema after writes, as `run_query` does. Nothing is recorded if the
+    /// project the action started on is no longer open: the timeline would
+    /// be another project's.
+    async fn record(&self, event: LabEvent, guard: &ProjectGuard) {
         let mut workbench = self.workbench.write().await;
+        if guard.is_closed() {
+            return;
+        }
         workbench
             .record_lab_event(
                 &event.label,
@@ -333,28 +397,31 @@ struct CompareRequest {
 
 async fn execute_run(
     state: &LabState,
+    project: &Project,
     question: &str,
     mode: RagMode,
     settings: &RunSettings,
     params: &RagParams,
     allow_remote: bool,
 ) -> Result<RagRun, WebError> {
-    let (graph, db_path) = state.graph().await?;
-    let (run, event) = state
-        .service
-        .execute_run(
-            graph,
-            db_path,
-            question,
-            mode,
-            settings,
-            params,
-            allow_remote,
-            None,
-        )
-        .await
-        .map_err(lab_error)?;
-    state.record(event).await;
+    let (run, event) = until_closed(&project.guard, async {
+        state
+            .service
+            .execute_run(
+                project.graph.clone(),
+                project.db_path.clone(),
+                question,
+                mode,
+                settings,
+                params,
+                allow_remote,
+                None,
+            )
+            .await
+            .map_err(lab_error)
+    })
+    .await?;
+    state.record(event, &project.guard).await;
     Ok(run)
 }
 
@@ -381,12 +448,18 @@ async fn run_stream(
         )
         .await
         .map_err(lab_error)?;
-    let (graph, db_path) = state.graph().await?;
+    let Project {
+        graph,
+        db_path,
+        guard,
+    } = state.project().await?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let run: RunFuture = Box::pin(async move {
-        let outcome = state
-            .service
-            .execute_run(
+        // Closing the project drops the run (and its graph handle).
+        let outcome = tokio::select! {
+            biased;
+            _ = guard.closed() => return Err(PROJECT_CLOSED.to_string()),
+            outcome = state.service.execute_run(
                 graph,
                 db_path,
                 &request.question,
@@ -395,11 +468,11 @@ async fn run_stream(
                 &request.params,
                 request.allow_remote,
                 Some(tx),
-            )
-            .await;
+            ) => outcome,
+        };
         match outcome {
             Ok((run, event)) => {
-                state.record(event).await;
+                state.record(event, &guard).await;
                 Ok(run)
             }
             Err(err) => Err(err.to_string()),
@@ -559,21 +632,24 @@ async fn eval_run(
     Path(id): Path<String>,
     Json(request): Json<EvalRunRequest>,
 ) -> Result<Json<Vec<EvalCell>>, WebError> {
-    let (graph, db_path) = state.graph().await?;
-    let cells = state
-        .service
-        .eval_question(
-            graph,
-            &db_path,
-            &id,
-            request.question,
-            &request.modes,
-            &request.settings,
-            &request.params,
-            request.allow_remote,
-        )
-        .await
-        .map_err(lab_error)?;
+    let project = state.project().await?;
+    let cells = until_closed(&project.guard, async {
+        state
+            .service
+            .eval_question(
+                project.graph.clone(),
+                &project.db_path,
+                &id,
+                request.question,
+                &request.modes,
+                &request.settings,
+                &request.params,
+                request.allow_remote,
+            )
+            .await
+            .map_err(lab_error)
+    })
+    .await?;
     Ok(Json(cells))
 }
 
@@ -591,12 +667,12 @@ async fn eval_report(
     Path(id): Path<String>,
     Json(request): Json<EvalReportRequest>,
 ) -> Result<Json<EvalSetView>, WebError> {
-    let (_, db_path) = state.graph().await?;
+    let project = state.project().await?;
     let modes = LabService::eval_modes(&request.modes, &request.params).map_err(lab_error)?;
     let (set, event) = state
         .service
         .save_eval_report(
-            &db_path,
+            &project.db_path,
             &id,
             modes,
             &request.settings,
@@ -604,7 +680,7 @@ async fn eval_report(
             request.cells,
         )
         .map_err(lab_error)?;
-    state.record(event).await;
+    state.record(event, &project.guard).await;
     Ok(Json(eval_view(set)))
 }
 
@@ -612,8 +688,10 @@ async fn run(
     State(state): State<LabState>,
     Json(request): Json<RunRequest>,
 ) -> Result<Json<RagRun>, WebError> {
+    let project = state.project().await?;
     let run = execute_run(
         &state,
+        &project,
         &request.question,
         request.mode,
         &request.settings,
@@ -642,11 +720,15 @@ async fn compare(
         )
         .await
         .map_err(lab_error)?;
+    // Every mode runs on the project open now, even if another one is
+    // opened meanwhile.
+    let project = state.project().await?;
     let mut runs = Vec::new();
     for mode in &request.modes {
         runs.push(
             execute_run(
                 &state,
+                &project,
                 &request.question,
                 *mode,
                 &request.settings,
@@ -701,13 +783,23 @@ async fn embed(
     State(state): State<LabState>,
     Json(request): Json<EmbedRequest>,
 ) -> Result<Json<Value>, WebError> {
-    let (graph, _) = state.graph().await?;
+    let project = state.project().await?;
     let (outcome, event) = state
         .service
-        .embed(&graph, &request)
+        .embed(
+            &project.graph,
+            &request,
+            &Stop::on_close(project.guard.clone()),
+        )
         .await
         .map_err(lab_error)?;
-    state.record(event).await;
+    if outcome.stopped {
+        return Err(project_closed(format!(
+            "the project was closed; {} nodes had been embedded and are kept",
+            outcome.embedded
+        )));
+    }
+    state.record(event, &project.guard).await;
     Ok(Json(json!(outcome)))
 }
 
@@ -721,13 +813,13 @@ async fn fulltext(
     State(state): State<LabState>,
     Json(request): Json<FulltextRequest>,
 ) -> Result<Json<Value>, WebError> {
-    let (graph, _) = state.graph().await?;
+    let project = state.project().await?;
     let (statement, event) = state
         .service
-        .fulltext(&graph, &request.label, &request.property)
+        .fulltext(&project.graph, &request.label, &request.property)
         .await
         .map_err(lab_error)?;
-    state.record(event).await;
+    state.record(event, &project.guard).await;
     Ok(Json(json!({"ok": true, "statement": statement})))
 }
 
@@ -748,13 +840,13 @@ async fn communities_build(
     State(state): State<LabState>,
     Json(options): Json<BuildOptions>,
 ) -> Result<Json<Value>, WebError> {
-    let (graph, _) = state.graph().await?;
+    let project = state.project().await?;
     let (outcome, event) = state
         .service
-        .build_communities(&graph, &options)
+        .build_communities(&project.graph, &options)
         .await
         .map_err(lab_error)?;
-    state.record(event).await;
+    state.record(event, &project.guard).await;
     Ok(Json(json!(outcome)))
 }
 
@@ -777,19 +869,26 @@ async fn communities_reports(
     State(state): State<LabState>,
     Json(request): Json<ReportsRequest>,
 ) -> Result<Json<Value>, WebError> {
-    let (graph, _) = state.graph().await?;
+    let project = state.project().await?;
     let (outcome, event) = state
         .service
         .write_reports(
-            &graph,
+            &project.graph,
             &request.settings,
             request.level,
             request.limit,
             request.allow_remote,
+            &Stop::on_close(project.guard.clone()),
         )
         .await
         .map_err(lab_error)?;
-    state.record(event).await;
+    if outcome.stopped {
+        return Err(project_closed(format!(
+            "the project was closed; {} reports had been written and are kept",
+            outcome.written
+        )));
+    }
+    state.record(event, &project.guard).await;
     Ok(Json(json!(outcome)))
 }
 

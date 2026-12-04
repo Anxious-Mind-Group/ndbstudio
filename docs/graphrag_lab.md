@@ -245,8 +245,12 @@ sesión (y/n).
   sea loopback.
 - La herramienta `nql_query` analiza la sentencia y solo ejecuta lecturas. Si
   no puede analizarla, la rechaza. También rechaza `export … to` a una ruta.
-- Una corrida larga mantiene la base en uso hasta que termina. Mientras tanto,
-  reabrir el mismo proyecto falla con un error de "ya está abierta".
+- Cerrar el proyecto (o abrir o borrar uno) detiene el trabajo del lab que lo
+  usa, así que la base se puede volver a abrir enseguida. Las corridas y las
+  evaluaciones se descartan y no se guardan; los embeddings y los reportes
+  paran entre elementos y conservan lo que ya escribieron. Crear un índice
+  full-text o las comunidades es una sola llamada al motor: termina primero.
+  No se agrega nada a la línea de tiempo de un proyecto abierto mientras tanto.
 
 ## Referencias
 
