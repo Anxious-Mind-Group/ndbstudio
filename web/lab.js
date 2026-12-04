@@ -22,6 +22,9 @@ const lab = {
   runs: [],
   lastRuns: [],
   busy: false,
+  // The project a comparison or evaluation runs on, and why it stopped.
+  workProject: null,
+  stopReason: null,
   prefs: loadLabPrefs(),
 };
 
@@ -42,6 +45,7 @@ function labEl(id) {
 }
 
 function labErrorInfo(err) {
+  if (err.code) return { message: err.message, code: err.code };
   try {
     const parsed = JSON.parse(err.message);
     return { message: parsed.error || err.message, code: parsed.code || null };
@@ -117,7 +121,9 @@ async function labStream(path, body, what, signal, onEvent) {
       if (!data.length) return;
       const payload = JSON.parse(data.join("\n"));
       if (event === "done") result = payload;
-      else if (event === "error") throw new Error(payload.error || "the run failed");
+      else if (event === "error") {
+        throw labError({ message: payload.error || "the run failed", code: payload.code || null });
+      }
       else onEvent(event, payload);
     };
     for (;;) {
@@ -137,13 +143,28 @@ async function labStream(path, body, what, signal, onEvent) {
   return withRemoteConsent(send, what);
 }
 
+// An Error that keeps the server's `code` (project_closed…).
+function labError(info) {
+  return Object.assign(new Error(info.message), { code: info.code });
+}
+
+// The project changed since lab work started on `dbPath`: the rest of a
+// comparison or evaluation must not run on another project.
+function labProjectChanged(dbPath) {
+  return !state.workspace.projectOpen || state.workspace.dbPath !== dbPath;
+}
+
+function isProjectStop(err) {
+  return err.code === "project_closed" || lab.stopReason === "project";
+}
+
 async function withRemoteConsent(send, what) {
   try {
     return await send();
   } catch (err) {
     if (err.name === "AbortError") throw err;
     const info = labErrorInfo(err);
-    if (info.code !== "remote_consent_required") throw new Error(info.message);
+    if (info.code !== "remote_consent_required") throw labError(info);
     if (!(await askRemoteConsent(what))) throw new Error("cancelled: remote use not allowed");
     renderLabBadges();
     try {
@@ -386,6 +407,9 @@ async function runLab() {
   if (!settings.chat_model) return setRunStatus("Pick a chat model.", "error");
   lab.busy = true;
   lab.abort = new AbortController();
+  lab.stopReason = null;
+  const project = state.workspace.dbPath;
+  lab.workProject = project;
   labEl("labRunButton").disabled = true;
   labEl("labCancelButton").hidden = false;
   const started = performance.now();
@@ -395,8 +419,14 @@ async function runLab() {
   lab.lastRuns = [];
   renderLabResults(slots);
   let cancelled = false;
+  let stopped = false;
   try {
     for (const [i, mode] of modes.entries()) {
+      if (labProjectChanged(project)) {
+        stopped = true;
+        slots.splice(i);
+        break;
+      }
       const label = LAB_MODES.find((m) => m.id === mode)?.label || mode;
       setRunStatus(`running ${label} (${i + 1}/${modes.length})…`, "busy");
       slots[i].live = { steps: [], text: "" };
@@ -410,6 +440,11 @@ async function runLab() {
         slots[i] = run;
         lab.lastRuns.push(run);
       } catch (err) {
+        if (isProjectStop(err)) {
+          stopped = true;
+          slots.splice(i);
+          break;
+        }
         if (err.name === "AbortError" || err.message.startsWith("cancelled")) {
           cancelled = true;
           slots.splice(i);
@@ -421,7 +456,9 @@ async function runLab() {
     }
     const seconds = ((performance.now() - started) / 1000).toFixed(1);
     const failed = slots.filter((r) => r.failed || r.error).length;
-    if (cancelled) setRunStatus(`Cancelled after ${slots.length} of ${modes.length} runs (${seconds} s).`, "error");
+    if (stopped) {
+      setRunStatus(`Stopped: the project was closed. ${slots.length} of ${modes.length} runs done; nothing more was run.`, "error");
+    } else if (cancelled) setRunStatus(`Cancelled after ${slots.length} of ${modes.length} runs (${seconds} s).`, "error");
     else if (failed) setRunStatus(`${failed} of ${modes.length} runs failed (${seconds} s). See the red cards.`, "error");
     else setRunStatus(`${modes.length} run${modes.length > 1 ? "s" : ""} done in ${seconds} s.`, "ok");
     renderLabResults(slots);
@@ -430,6 +467,7 @@ async function runLab() {
   } finally {
     lab.busy = false;
     lab.abort = null;
+    lab.workProject = null;
     labEl("labRunButton").disabled = false;
     labEl("labCancelButton").hidden = true;
   }
@@ -1299,12 +1337,20 @@ async function runLabEval() {
   const settings = labSettings();
   const params = { ...labParams(), retrieval_only: retrievalOnly };
   lab.eval.abort = new AbortController();
+  lab.stopReason = null;
+  const project = state.workspace.dbPath;
+  lab.workProject = project;
   lab.eval.partial = { modes, retrieval_only: retrievalOnly, cells: [] };
   labEl("labEvalCancel").hidden = false;
   renderLabEvals();
   let cancelled = false;
+  let stopped = false;
   try {
     for (const [i] of set.questions.entries()) {
+      if (labProjectChanged(project)) {
+        stopped = true;
+        break;
+      }
       status.textContent = `question ${i + 1} of ${set.questions.length} in ${modes.length} mode${modes.length === 1 ? "" : "s"}…`;
       try {
         const cells = await labCall(
@@ -1315,6 +1361,10 @@ async function runLabEval() {
         );
         lab.eval.partial.cells.push(...cells);
       } catch (err) {
+        if (isProjectStop(err)) {
+          stopped = true;
+          break;
+        }
         if (err.name === "AbortError" || err.message.startsWith("cancelled")) {
           cancelled = true;
           break;
@@ -1323,7 +1373,9 @@ async function runLabEval() {
       }
       renderEvalMatrix();
     }
-    if (cancelled) {
+    if (stopped) {
+      status.textContent = "Stopped: the project was closed; the partial result is not saved.";
+    } else if (cancelled) {
       status.textContent = `Cancelled after ${new Set(lab.eval.partial.cells.map((c) => c.question)).size} questions; the partial result is not saved.`;
     } else {
       const saved = await api(`/api/lab/evals/${encodeURIComponent(set.id)}/report`, {
@@ -1340,6 +1392,7 @@ async function runLabEval() {
     status.textContent = err.message;
   } finally {
     lab.eval.abort = null;
+    lab.workProject = null;
     labEl("labEvalCancel").hidden = true;
     renderLabEvals();
   }
@@ -1404,6 +1457,12 @@ if (typeof refreshWorkbench === "function") {
   refreshWorkbench = async function (...args) {
     const result = await originalRefreshWorkbench.apply(this, args);
     state.labGraphHint = null;
+    // Lab work started on another project stops now, before its next request.
+    if (lab.workProject !== null && labProjectChanged(lab.workProject)) {
+      lab.stopReason = "project";
+      lab.abort?.abort();
+      lab.eval.abort?.abort();
+    }
     if (lab.available && !lab.refreshing) {
       lab.refreshing = true;
       refreshLab().finally(() => (lab.refreshing = false));

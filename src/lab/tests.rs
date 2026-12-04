@@ -1412,6 +1412,7 @@ async fn closing_the_project_drops_lab_runs_and_frees_the_database() {
     );
     assert!(events.contains("event: error"), "{events}");
     assert!(events.contains("the project was closed"), "{events}");
+    assert!(events.contains(r#""code":"project_closed""#), "{events}");
     assert!(!events.contains("event: done"), "{events}");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     Graph::open(dir.path()).await.unwrap();
