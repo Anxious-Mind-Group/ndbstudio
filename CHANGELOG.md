@@ -96,7 +96,9 @@
   runs and evaluations are dropped (HTTP 409, or an `error` event when
   streamed), embeddings and reports stop between items. A lab action that
   ends after another project was opened is no longer recorded in that
-  project's timeline.
+  project's timeline. The lab page stops the rest of a comparison or an
+  evaluation when the project changes, so its remaining modes or questions
+  do not run on another project.
 
 ### Removed
 - `sketch` and `commit` from editor highlighting (the engine rejects them).

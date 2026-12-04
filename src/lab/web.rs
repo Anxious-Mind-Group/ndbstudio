@@ -535,7 +535,12 @@ async fn next_run_event(mut s: StreamState) -> Option<(Result<Event, Infallible>
                 }
                 s.tail.push_back(match *outcome {
                     Ok(run) => sse_event("done", &run),
-                    Err(message) => sse_event("error", &json!({ "error": message })),
+                    Err(message) => {
+                        // Same code as the 409 of `/api/lab/run`, so the page
+                        // can stop the rest of a comparison.
+                        let code = (message == PROJECT_CLOSED).then_some("project_closed");
+                        sse_event("error", &json!({ "error": message, "code": code }))
+                    }
                 });
             }
         }
