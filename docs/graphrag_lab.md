@@ -97,6 +97,10 @@ de responder. Si una corrida dice que el modelo se detuvo en el límite de
 tokens, sube "max tokens". Por eso el modelo de chat por defecto evita los
 modelos con nombre de razonador.
 
+La temperatura solo se manda a los proveedores compatibles con OpenAI (Ollama,
+OpenAI y el personalizado). Los modelos actuales de Claude no la aceptan, así
+que a Anthropic no se le manda.
+
 ### Vectores guardados
 
 El motor no lista las etiquetas de embeddings, así que el laboratorio prueba
